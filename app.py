@@ -136,10 +136,11 @@ def _init_browser_locked(profile_id="default"):
     global _browser, _active_profile_id
     pdir = get_profile_dir(profile_id)
     _active_profile_id = profile_id
-    push_step(f"Chrome launch [{profile_id}]...")
+    push_step(f"Fast Chrome launch [{profile_id}]...")
     _clear_stale_profile_locks(pdir)
 
     opts = Options()
+    opts.page_load_strategy = "eager"
     binary = find_chrome_binary()
     if binary:
         opts.binary_location = binary
@@ -148,7 +149,9 @@ def _init_browser_locked(profile_id="default"):
     opts.add_argument("--no-sandbox")
     opts.add_argument("--disable-dev-shm-usage")
     opts.add_argument("--disable-gpu")
-    opts.add_argument("--window-size=1366,900")
+    opts.add_argument("--disable-extensions")
+    opts.add_argument("--disable-background-networking")
+    opts.add_argument("--window-size=1280,800")
     opts.add_argument("--disable-blink-features=AutomationControlled")
     opts.add_argument("--disable-notifications")
     opts.add_argument("--disable-popup-blocking")
@@ -164,8 +167,8 @@ def _init_browser_locked(profile_id="default"):
     opts.add_experimental_option("useAutomationExtension", False)
 
     _browser = webdriver.Chrome(options=opts)
-    _browser.set_page_load_timeout(45)
-    push_step("web.whatsapp.com load ho raha hai...", profile_id)
+    _browser.set_page_load_timeout(25)
+    push_step("WhatsApp Web open...", profile_id)
     _browser.get("https://web.whatsapp.com")
 
 
@@ -305,30 +308,41 @@ def parse_target_phones(raw_input):
     return cleaned
 
 
-# ----------------- FAST PAIR CODE -----------------
+# ----------------- STRICT & FAST PAIR CODE -----------------
 def extract_pair_code_from_page(driver):
     try:
-        els = driver.find_elements(
+        for el in driver.find_elements(By.XPATH, '//*[@data-link-code]'):
+            dl = (el.get_attribute("data-link-code") or "").strip().upper()
+            clean = dl.replace("-", "")
+            if re.fullmatch(r"[A-Z0-9]{8}", clean) and any(ch.isdigit() for ch in clean):
+                return f"{clean[:4]}-{clean[4:]}"
+
+        boxes = driver.find_elements(
             By.XPATH,
-            '//*[@data-link-code] | //span[string-length(normalize-space(text()))=1]'
+            '//div[contains(@data-testid, "link-device")]//span[string-length(normalize-space(text()))=1] '
+            '| //span[string-length(normalize-space(text()))=1]'
         )
         chars = []
-        for el in els:
-            dl = (el.get_attribute("data-link-code") or "").strip().upper()
-            if re.fullmatch(r"[A-Z0-9]{8}|[A-Z0-9]{4}-[A-Z0-9]{4}", dl):
-                return dl if "-" in dl else f"{dl[:4]}-{dl[4:]}"
-            tx = (el.text or "").strip().upper()
-            if re.fullmatch(r"[A-Z0-9]", tx):
-                chars.append(tx)
+        for el in boxes:
+            try:
+                if not el.is_displayed():
+                    continue
+                tx = (el.text or "").strip().upper()
+                if re.fullmatch(r"[A-Z0-9]", tx):
+                    chars.append(tx)
+            except Exception:
+                continue
+
         if len(chars) >= 8:
             c8 = "".join(chars[:8])
-            return f"{c8[:4]}-{c8[4:8]}"
+            if any(ch.isdigit() for ch in c8):
+                return f"{c8[:4]}-{c8[4:]}"
 
         body_text = driver.find_element(By.TAG_NAME, "body").text or ""
-        m = re.search(r"\b([A-Z0-9]{4}[-\s]?[A-Z0-9]{4})\b", body_text.upper())
-        if m:
-            raw = m.group(1).replace(" ", "")
-            return f"{raw[:4]}-{raw[4:]}" if len(raw) == 8 else raw
+        for m in re.finditer(r"\b([A-Z0-9]{4}[-\s]?[A-Z0-9]{4})\b", body_text.upper()):
+            raw = m.group(1).replace(" ", "").replace("-", "")
+            if len(raw) == 8 and any(ch.isdigit() for ch in raw):
+                return f"{raw[:4]}-{raw[4:]}"
     except Exception:
         pass
     return None
@@ -346,28 +360,25 @@ def request_pair_code(phone_raw, profile_id="default"):
         push_step(f"Fast pair [{prof}] +{cc or ''} {national}", disp_phone)
         driver = get_browser(profile_id=prof, force_new=False)
 
-        deadline = time.time() + 9
+        deadline = time.time() + 7
         while time.time() < deadline:
             if check_login_state_now(driver) is True:
                 with lock:
                     logged_in_cache = True
-                try:
-                    driver.save_screenshot(PAIR_PROOF_FILE)
-                except Exception:
-                    pass
                 return {"logged_in": True, "profile_id": prof, "proof_url": "/pair_proof.png"}
             if driver.find_elements(By.CSS_SELECTOR, "canvas") or driver.find_elements(By.TAG_NAME, "input"):
                 break
-            time.sleep(0.2)
+            time.sleep(0.15)
 
         for trig in driver.find_elements(
             By.XPATH,
             '//*[contains(translate(text(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "link with phone number")]'
         ):
             try:
-                trig.click()
-                time.sleep(0.45)
-                break
+                if trig.is_displayed():
+                    driver.execute_script("arguments[0].click();", trig)
+                    time.sleep(0.3)
+                    break
             except Exception:
                 pass
 
@@ -382,7 +393,7 @@ def request_pair_code(phone_raw, profile_id="default"):
                         c_inp.send_keys(Keys.CONTROL + "a")
                         c_inp.send_keys(Keys.BACKSPACE)
                         c_inp.send_keys(cc)
-                        time.sleep(0.2)
+                        time.sleep(0.15)
                         break
                 except Exception:
                     pass
@@ -397,7 +408,7 @@ def request_pair_code(phone_raw, profile_id="default"):
                     inp.send_keys(Keys.CONTROL + "a")
                     inp.send_keys(Keys.BACKSPACE)
                     inp.send_keys(national)
-                    time.sleep(0.25)
+                    time.sleep(0.2)
                     break
             except Exception:
                 pass
@@ -408,18 +419,18 @@ def request_pair_code(phone_raw, profile_id="default"):
         ):
             try:
                 if btn.is_displayed():
-                    btn.click()
+                    driver.execute_script("arguments[0].click();", btn)
                     break
             except Exception:
                 pass
 
-        code_deadline = time.time() + 7
+        code_deadline = time.time() + 6
         found_code = None
         while time.time() < code_deadline:
             found_code = extract_pair_code_from_page(driver)
             if found_code:
                 break
-            time.sleep(0.2)
+            time.sleep(0.15)
 
         try:
             driver.save_screenshot(PAIR_PROOF_FILE)
@@ -427,7 +438,7 @@ def request_pair_code(phone_raw, profile_id="default"):
             pass
 
         if found_code:
-            push_step(f"Pair code ready: {found_code}", disp_phone)
+            push_step(f"Code ready: {found_code}", disp_phone)
             return {
                 "logged_in": False,
                 "profile_id": prof,
@@ -437,7 +448,7 @@ def request_pair_code(phone_raw, profile_id="default"):
                 "proof_url": "/pair_proof.png",
             }
 
-        push_step("Pair code nahi mila — preview dekho", disp_phone)
+        push_step("Code nahi mila — preview dekho", disp_phone)
         return {
             "logged_in": False,
             "profile_id": prof,
@@ -706,7 +717,7 @@ MAIN_HTML = """<!DOCTYPE html>
     <input id="profileId" value="default" placeholder="default">
 
     <label>Phone Number (with country code)</label>
-    <input id="myPhone" placeholder="+2250700000000 ya +4520123456" value="+225">
+    <input id="myPhone" placeholder="+2250151487735 ya +4520123456" value="+225">
 
     <button class="green" onclick="generatePairCode()">⚡ Fast Pair Code</button>
     <button class="gray" onclick="window.open('/qr','_blank')">📷 QR Page</button>
