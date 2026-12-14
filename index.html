@@ -2,10 +2,11 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>WhatsApp Report + Number Data</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WhatsApp Report rk raja xwd</title>
 <style>
-  body { font-family: Arial; max-width: 950px; margin: 20px auto;
-         padding: 10px; background: #f0f2f5; }
+  body { font-family: Arial, sans-serif; max-width: 950px; margin: 20px auto;
+         padding: 10px; background: #f0f2f5; color: #222; }
   .card { background: white; padding: 20px; border-radius: 10px;
           margin-bottom: 15px; box-shadow: 0 2px 5px rgba(0,0,0,.1); }
   label { display: block; margin-top: 10px; font-weight: bold; font-size: 14px; }
@@ -13,19 +14,23 @@
           border: 1px solid #ccc; border-radius: 5px; font-size: 15px; }
   button { border: none; padding: 10px 18px; border-radius: 5px;
            cursor: pointer; font-weight: bold; margin: 8px 5px 0 0; color: #fff; }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
   .green { background: #25D366; } .red { background: #dc3545; }
   .blue { background: #0d6efd; } .gray { background: #6c757d; }
   .purple { background: #6f42c1; }
   table { width: 100%; border-collapse: collapse; }
   th, td { padding: 8px; border-bottom: 1px solid #eee; text-align: left; font-size: 13px; }
   th { background: #075E54; color: #fff; }
-  .badge { padding: 3px 8px; border-radius: 4px; font-size: 11px; color: #fff; }
+  .badge { padding: 3px 8px; border-radius: 4px; font-size: 11px; color: #fff; display: inline-block; }
   .ok { background: #25D366; } .fail { background: #dc3545; }
   .pend { background: #ffc107; color:#000; }
   .run { background: #25D366; } .stop { background: #6c757d; }
   .hint { background: #fff3cd; padding: 12px; border-radius: 8px;
           font-size: 13px; margin-bottom: 15px; border-left: 4px solid #ffc107; }
-  .proof img { max-width: 100%; border-radius: 8px; border: 2px solid #25D366; }
+  .err-box { background: #fdecea; color: #842029; border-left: 4px solid #dc3545;
+             padding: 10px 12px; border-radius: 6px; font-size: 12px;
+             white-space: pre-wrap; margin-top: 10px; display: none; }
+  .proof img { max-width: 100%; border-radius: 8px; border: 2px solid #25D366; display: none; }
   .lookup-head { display:flex; align-items:center; gap:15px; }
   .lookup-head img { width:70px; height:70px; border-radius:50%; object-fit:cover;
                      border:2px solid #25D366; background:#eee; }
@@ -44,8 +49,8 @@
   <div class="hint">
     <b>Kaise kaam karta hai:</b><br>
     1. <a href="/qr" target="_blank">/qr</a> par jaakar <b>sender account</b> ka QR scan karo (ek baar).<br>
-    2. Neeche box mein <b>DUSRE ka number</b> daalo (jisko report bhejni hai ya jiska data chahiye).<br>
-    3. "Ek Report Bhejo" ya "Number Data Dekho" dabao.
+    2. Neeche box mein <b>DUSRE ka number</b> daalo (10-digit Indian number ya country code ke saath, jaise <code>9876543210</code> ya <code>+919876543210</code>).<br>
+    3. "Dusre ko Report Bhejo" ya "Dusre ka Data Dekho" dabao.
   </div>
 
   <div class="card">
@@ -60,11 +65,11 @@
 
     <div>
       <button class="gray" onclick="openQR()">📷 QR Login (Sender)</button>
-      <button class="purple" onclick="lookupNumber()">🔍 Dusre ka Data Dekho</button>
-      <button class="blue" onclick="sendOnce()">📤 Dusre ko Report Bhejo</button>
-      <button class="green" onclick="startContinuous()">▶️ Continuous Start</button>
-      <button class="red" onclick="stopContinuous()">⏹️ Stop</button>
-      <button class="gray" onclick="resetBrowser()">♻️ Reset Browser</button>
+      <button id="btn-lookup" class="purple" onclick="lookupNumber()">🔍 Dusre ka Data Dekho</button>
+      <button id="btn-send" class="blue" onclick="sendOnce()">📤 Dusre ko Report Bhejo</button>
+      <button id="btn-start" class="green" onclick="startContinuous()">▶️ Continuous Start</button>
+      <button id="btn-stop" class="red" onclick="stopContinuous()">⏹️ Stop</button>
+      <button id="btn-reset" class="gray" onclick="resetBrowser()">♻️ Reset Browser</button>
     </div>
 
     <p style="margin-top:12px;">Status:
@@ -73,6 +78,7 @@
       <span id="login-badge" class="badge fail">Not Logged In</span>
     </p>
     <p id="msg-line" style="color:#075E54;font-weight:bold;"></p>
+    <div id="err-box" class="err-box"></div>
   </div>
 
   <div class="card">
@@ -84,8 +90,8 @@
 
   <div class="card proof">
     <h3>✅ Last Real Proof Screenshot</h3>
-    <p style="color:#666;font-size:13px">Send ya Lookup ke baad ka real screenshot</p>
-    <img id="proof-img" src="" alt="Proof screenshot yahan dikhegi" />
+    <p id="proof-placeholder" style="color:#666;font-size:13px">Send ya Lookup ke baad proof screenshot yahan dikhegi.</p>
+    <img id="proof-img" src="" alt="Proof screenshot" />
   </div>
 
   <div class="card">
@@ -101,20 +107,81 @@
   </div>
 
 <script>
-function showMsg(t){ document.getElementById('msg-line').innerText = t; }
-function openQR(){ window.open('/qr', '_blank'); }
-function esc(s){
-  return (s||'').replace(/[&<>"']/g, c => ({
-    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+let lastRenderedProofTime = 0;
+
+function showMsg(t) {
+  document.getElementById('msg-line').innerText = t || '';
+}
+
+function showError(errText) {
+  const box = document.getElementById('err-box');
+  if (!errText) {
+    box.style.display = 'none';
+    box.textContent = '';
+    return;
+  }
+  box.style.display = 'block';
+  box.textContent = errText;
+}
+
+function openQR() {
+  window.open('/qr', '_blank');
+}
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   }[c]));
 }
-function badgeClass(s){
+
+function badgeClass(s) {
+  s = String(s || '');
   if (s.startsWith('Sent') || s.startsWith('Delivered')) return 'badge ok';
   if (s.startsWith('Pending')) return 'badge pend';
   return 'badge fail';
 }
 
-function renderLookup(d){
+function getValidPhoneInput() {
+  const raw = document.getElementById('phone').value.trim();
+  const digits = raw.replace(/\D/g, '');
+  if (!raw || digits.length < 10) {
+    alert('Sahi 10-digit ya country code ke saath number daalo');
+    return null;
+  }
+  return raw;
+}
+
+async function safeJsonFetch(url, options = {}) {
+  const res = await fetch(url, options);
+  const text = await res.text();
+  try {
+    return { ok: res.ok, status: res.status, data: JSON.parse(text) };
+  } catch {
+    return {
+      ok: false,
+      status: res.status,
+      data: { error: `Server response invalid (${res.status}): ${text.slice(0, 180)}` }
+    };
+  }
+}
+
+function updateProofImage(proofTime) {
+  if (!proofTime || proofTime === lastRenderedProofTime) return;
+  lastRenderedProofTime = proofTime;
+  const img = document.getElementById('proof-img');
+  const ph = document.getElementById('proof-placeholder');
+  img.onload = () => {
+    img.style.display = 'block';
+    ph.style.display = 'none';
+  };
+  img.onerror = () => {
+    img.style.display = 'none';
+    ph.style.display = 'block';
+  };
+  img.src = '/proof.png?t=' + encodeURIComponent(proofTime);
+}
+
+function renderLookup(d) {
   const box = document.getElementById('lookup-result');
   if (d.error) {
     box.innerHTML = `<p style="color:#dc3545"><b>❌ ${esc(d.error)}</b></p>`;
@@ -122,9 +189,10 @@ function renderLookup(d){
   }
   const pic = (d.profile_pic && d.profile_pic.startsWith('http'))
     ? `<img src="${esc(d.profile_pic)}" onerror="this.style.display='none'"/>`
-    : `<img src="" alt="No Pic"/>`;
+    : `<img src="" alt="No Pic" style="display:none"/>`;
+
   const msgs = (d.messages || []).map(m => `
-    <div class="msg ${m.direction}">
+    <div class="msg ${esc(m.direction)}">
       ${esc(m.text)}
       ${m.meta ? `<small>${esc(m.meta)}</small>` : ''}
     </div>`).join('');
@@ -142,101 +210,170 @@ function renderLookup(d){
     </div>
     ${d.about ? `<p style="margin-top:10px"><b>About / Status:</b> ${esc(d.about)}</p>` : ''}
     ${d.note && d.valid ? `<p style="color:#dc3545">${esc(d.note)}</p>` : ''}
-    <p style="font-size:12px;color:#888">Time: ${d.duration} sec</p>
-    <h4 style="margin-bottom:5px">Recent Messages (${(d.messages||[]).length})</h4>
+    <p style="font-size:12px;color:#888">Time: ${esc(d.duration)} sec</p>
+    <h4 style="margin-bottom:5px">Recent Messages (${(d.messages || []).length})</h4>
     <div class="msg-list">${msgs || '<span style="color:#888">Koi message nahi mila</span>'}</div>
   `;
 }
 
 async function lookupNumber() {
-  const phone = document.getElementById('phone').value.trim();
-  if (!phone) return alert('Dusre ka number daalo');
+  const phone = getValidPhoneInput();
+  if (!phone) return;
+  const btn = document.getElementById('btn-lookup');
+  btn.disabled = true;
+  showError('');
   showMsg('Dusre ke number ka data la raha hoon...');
-  const res = await fetch('/lookup', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({phone})
-  });
-  const d = await res.json();
-  renderLookup(d);
-  showMsg(d.error ? '❌ ' + d.error
-                  : (d.valid ? `✅ Data loaded (${d.duration} sec)`
-                             : `⚠️ ${d.note || 'Invalid'}`));
-  if (!d.error) {
-    document.getElementById('proof-img').src = '/proof.png?t=' + Date.now();
+
+  try {
+    const { data: d } = await safeJsonFetch('/lookup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone })
+    });
+    renderLookup(d);
+    if (d.error) {
+      showMsg('❌ ' + d.error);
+      showError(d.error);
+    } else {
+      showMsg(d.valid
+        ? `✅ Data loaded (${d.duration} sec)`
+        : `⚠️ ${d.note || 'Invalid'}`);
+      updateProofImage(Date.now());
+    }
+  } catch (e) {
+    showMsg('❌ Network error');
+    showError(String(e));
+  } finally {
+    btn.disabled = false;
   }
 }
 
 async function sendOnce() {
-  const phone = document.getElementById('phone').value.trim();
-  const message = document.getElementById('message').value.trim();
-  if (!phone) return alert('Dusre ka number daalo');
+  const phone = getValidPhoneInput();
+  if (!phone) return;
+  const message = document.getElementById('message').value.trim() || 'Report';
+  const btn = document.getElementById('btn-send');
+  btn.disabled = true;
+  showError('');
   showMsg('Dusre ko report bhej raha hoon... verify kar raha hoon...');
-  const res = await fetch('/send_once', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({phone, message})
-  });
-  const d = await res.json();
-  if (d.error) { showMsg('❌ ' + d.error); return; }
-  showMsg(d.success
-    ? `✅ REAL Sent to ${phone}: ${d.real_status} (${d.duration} sec)`
-    : `❌ FAIL: ${d.real_status} — ${d.detail}`);
-  if (d.proof_url) document.getElementById('proof-img').src = d.proof_url;
-  refresh();
+
+  try {
+    const { data: d } = await safeJsonFetch('/send_once', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone, message })
+    });
+    if (d.error) {
+      showMsg('❌ ' + d.error);
+      showError(d.error);
+      return;
+    }
+    if (d.success) {
+      showMsg(`✅ REAL Sent to ${phone}: ${d.real_status} (${d.duration} sec)`);
+      showError('');
+    } else {
+      showMsg(`❌ FAIL: ${d.real_status} — ${d.detail}`);
+      showError(d.last_error || d.detail || 'Send failed');
+    }
+    if (d.proof_url) {
+      updateProofImage(Date.now());
+    }
+    await refresh();
+  } catch (e) {
+    showMsg('❌ Network error');
+    showError(String(e));
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function startContinuous() {
-  const phone = document.getElementById('phone').value.trim();
-  const message = document.getElementById('message').value.trim();
+  const phone = getValidPhoneInput();
+  if (!phone) return;
+  const message = document.getElementById('message').value.trim() || 'Report';
   const interval = document.getElementById('interval').value;
-  if (!phone) return alert('Dusre ka number daalo');
-  const res = await fetch('/start', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({phone, message, interval})
-  });
-  const d = await res.json();
-  showMsg(d.error ? '❌ ' + d.error : '✅ Continuous mode chalu (dusre ko report jayegi)');
+  showError('');
+
+  try {
+    const { data: d } = await safeJsonFetch('/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone, message, interval })
+    });
+    if (d.error) {
+      showMsg('❌ ' + d.error);
+      showError(d.error);
+    } else {
+      showMsg('✅ Continuous mode chalu (dusre ko report jayegi)');
+    }
+    await refresh();
+  } catch (e) {
+    showMsg('❌ Network error');
+    showError(String(e));
+  }
 }
 
 async function stopContinuous() {
-  await fetch('/stop', {method: 'POST'});
-  showMsg('⏹️ Band ho gaya');
+  try {
+    await safeJsonFetch('/stop', { method: 'POST' });
+    showMsg('⏹️ Band ho gaya');
+    await refresh();
+  } catch (e) {
+    showError(String(e));
+  }
 }
 
 async function resetBrowser() {
-  await fetch('/reset_browser', {method: 'POST'});
-  showMsg('♻️ Browser reset. /qr se dobara login karo.');
+  try {
+    await safeJsonFetch('/reset_browser', { method: 'POST' });
+    lastRenderedProofTime = 0;
+    showMsg('♻️ Browser reset. /qr se dobara login karo.');
+    await refresh();
+  } catch (e) {
+    showError(String(e));
+  }
 }
 
 async function refresh() {
-  const reports = await (await fetch('/live_reports')).json();
-  const body = document.getElementById('report-body');
-  if (reports.length === 0) {
-    body.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#888">Abhi koi report nahi...</td></tr>';
-  } else {
-    body.innerHTML = reports.map(r => `
-      <tr>
-        <td>${esc(r.phone)}</td>
-        <td><b>${r.duration_seconds} sec</b></td>
-        <td><span class="${badgeClass(r.status)}">${esc(r.status)}</span></td>
-        <td>${esc(r.detail || '-')}<br><small style="color:#888">ID:${esc(r.token||'')}</small></td>
-        <td>${r.timestamp}</td>
-      </tr>`).join('');
-  }
-  const s = await (await fetch('/status')).json();
-  const b = document.getElementById('status-badge');
-  b.textContent = s.running ? `Running (har ${s.config.interval}s)` : 'Stopped';
-  b.className = 'badge ' + (s.running ? 'run' : 'stop');
+  try {
+    const { ok: repOk, data: reports } = await safeJsonFetch('/live_reports');
+    const body = document.getElementById('report-body');
+    if (repOk && Array.isArray(reports)) {
+      if (reports.length === 0) {
+        body.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#888">Abhi koi report nahi...</td></tr>';
+      } else {
+        body.innerHTML = reports.map(r => `
+          <tr>
+            <td>${esc(r.phone)}</td>
+            <td><b>${esc(r.duration_seconds)} sec</b></td>
+            <td><span class="${badgeClass(r.status)}">${esc(r.status)}</span></td>
+            <td>${esc(r.detail || '-')}<br><small style="color:#888">ID:${esc(r.token || '')}</small></td>
+            <td>${esc(r.timestamp)}</td>
+          </tr>`).join('');
+      }
+    }
 
-  const lb = document.getElementById('login-badge');
-  lb.textContent = s.logged_in ? 'Logged In' : 'Not Logged In';
-  lb.className = 'badge ' + (s.logged_in ? 'ok' : 'fail');
+    const { ok: stOk, data: s } = await safeJsonFetch('/status');
+    if (stOk && s) {
+      const b = document.getElementById('status-badge');
+      const intervalVal = (s.config && s.config.interval) ? s.config.interval : '';
+      b.textContent = s.running ? `Running (har ${intervalVal}s)` : 'Stopped';
+      b.className = 'badge ' + (s.running ? 'run' : 'stop');
 
-  if (s.proof_time) {
-    document.getElementById('proof-img').src = '/proof.png?t=' + s.proof_time;
+      const lb = document.getElementById('login-badge');
+      lb.textContent = s.logged_in ? 'Logged In' : 'Not Logged In';
+      lb.className = 'badge ' + (s.logged_in ? 'ok' : 'fail');
+
+      if (s.proof_time) {
+        updateProofImage(s.proof_time);
+      }
+    }
+  } catch {
+    // Ignore transient polling errors
   }
 }
 
-setInterval(refresh, 2000);
+setInterval(refresh, 2500);
 refresh();
 </script>
 </body>
