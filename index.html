@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>WhatsApp Report Live Dashboard</title>
+<style>
+  body { font-family: Arial; max-width: 900px; margin: 20px auto;
+         padding: 10px; background: #f0f2f5; }
+  .card { background: white; padding: 20px; border-radius: 10px;
+          margin-bottom: 15px; box-shadow: 0 2px 5px rgba(0,0,0,.1); }
+  label { display: block; margin-top: 10px; font-weight: bold; font-size: 14px; }
+  input { width: 100%; padding: 10px; box-sizing: border-box; margin-top: 5px;
+          border: 1px solid #ccc; border-radius: 5px; font-size: 15px; }
+  button { border: none; padding: 10px 18px; border-radius: 5px;
+           cursor: pointer; font-weight: bold; margin: 8px 5px 0 0; color: #fff; }
+  .green { background: #25D366; } .red { background: #dc3545; }
+  .blue { background: #0d6efd; } .gray { background: #6c757d; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: 8px; border-bottom: 1px solid #eee; text-align: left;
+           font-size: 14px; }
+  th { background: #075E54; color: #fff; }
+  .badge { padding: 3px 8px; border-radius: 4px; font-size: 12px; color: #fff; }
+  .ok { background: #25D366; } .fail { background: #dc3545; }
+  .run { background: #25D366; } .stop { background: #6c757d; }
+  .hint { background: #fff3cd; padding: 12px; border-radius: 8px;
+          font-size: 13px; margin-bottom: 15px; border-left: 4px solid #ffc107; }
+</style>
+</head>
+<body>
+  <h1>📱 WhatsApp Report Live Dashboard</h1>
+
+  <div class="hint">
+    <b>Pehli baar:</b> "Browser Kholo" dabao → WhatsApp Web mein QR scan karo →
+    login ke baad dashboard use karo.
+  </div>
+
+  <div class="card">
+    <label>WhatsApp Number</label>
+    <input id="phone" placeholder="+919876543210" value="+91">
+
+    <label>Report Message</label>
+    <input id="message" value="Daily Report OK">
+
+    <label>Interval (seconds) — Continuous mode</label>
+    <input id="interval" type="number" value="30" min="10">
+
+    <div>
+      <button class="gray" onclick="openBrowser()">🌐 Browser Kholo (QR Scan)</button>
+      <button class="blue" onclick="sendOnce()">📤 Ek Report Bhejo</button>
+      <button class="green" onclick="startContinuous()">▶️ Start</button>
+      <button class="red" onclick="stopContinuous()">⏹️ Stop</button>
+    </div>
+
+    <p style="margin-top:12px;">Status:
+      <span id="status-badge" class="badge stop">Stopped</span></p>
+    <p id="msg-line" style="color:#075E54;font-weight:bold;"></p>
+  </div>
+
+  <div class="card">
+    <h3>📊 Live Reports</h3>
+    <table>
+      <thead>
+        <tr><th>Phone</th><th>Time Taken</th><th>Status</th><th>Timestamp</th></tr>
+      </thead>
+      <tbody id="report-body">
+        <tr><td colspan="4" style="text-align:center;color:#888">Abhi koi report nahi...</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+<script>
+function showMsg(t){ document.getElementById('msg-line').innerText = t; }
+
+async function openBrowser() {
+  showMsg('Browser khol raha hoon... QR scan karo...');
+  const res = await fetch('/open_browser', {method: 'POST'});
+  const d = await res.json();
+  showMsg(d.success ? '✅ Browser khul gaya. Login check karo.'
+                    : '❌ Error: ' + d.error);
+}
+
+async function sendOnce() {
+  const phone = document.getElementById('phone').value.trim();
+  const message = document.getElementById('message').value.trim();
+  if (!phone) return alert('Phone number daalo');
+  showMsg('Report bhej raha hoon...');
+  const res = await fetch('/send_once', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({phone, message})
+  });
+  const d = await res.json();
+  if (d.error) { showMsg('❌ ' + d.error); return; }
+  showMsg(d.success ? `✅ Report lagi (${d.duration} sec)`
+                    : `❌ Fail: ${d.status}`);
+}
+
+async function startContinuous() {
+  const phone = document.getElementById('phone').value.trim();
+  const message = document.getElementById('message').value.trim();
+  const interval = document.getElementById('interval').value;
+  if (!phone) return alert('Phone number daalo');
+  const res = await fetch('/start', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({phone, message, interval})
+  });
+  const d = await res.json();
+  showMsg(d.error ? '❌ ' + d.error : '✅ Continuous mode chalu');
+}
+
+async function stopContinuous() {
+  await fetch('/stop', {method: 'POST'});
+  showMsg('⏹️ Band ho gaya');
+}
+
+async function refresh() {
+  const reports = await (await fetch('/live_reports')).json();
+  const body = document.getElementById('report-body');
+  if (reports.length === 0) {
+    body.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888">Abhi koi report nahi...</td></tr>';
+  } else {
+    body.innerHTML = reports.map(r => `
+      <tr>
+        <td>${r.phone}</td>
+        <td><b>${r.duration_seconds} sec</b></td>
+        <td><span class="badge ${r.status==='Success'?'ok':'fail'}">${r.status}</span></td>
+        <td>${r.timestamp}</td>
+      </tr>`).join('');
+  }
+  const s = await (await fetch('/status')).json();
+  const b = document.getElementById('status-badge');
+  b.textContent = s.running ? `Running (har ${s.config.interval}s)` : 'Stopped';
+  b.className = 'badge ' + (s.running ? 'run' : 'stop');
+}
+
+setInterval(refresh, 2000);
+refresh();
+</script>
+</body>
+</html>
