@@ -1,3 +1,8 @@
-Flask==3.0.3
-selenium==4.25.0
-webdriver-manager==4.0.2
+# Web framework
+Flask>=3.0.0
+
+# Browser automation
+selenium>=4.25.0
+
+# Chrome driver auto-download
+webdriver-manager>=4.0.0
