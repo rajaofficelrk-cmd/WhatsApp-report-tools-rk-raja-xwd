@@ -2,9 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>WhatsApp Report Live Dashboard</title>
+<title>WhatsApp Real Report + Number Data Dashboard</title>
 <style>
-  body { font-family: Arial; max-width: 900px; margin: 20px auto;
+  body { font-family: Arial; max-width: 950px; margin: 20px auto;
          padding: 10px; background: #f0f2f5; }
   .card { background: white; padding: 20px; border-radius: 10px;
           margin-bottom: 15px; box-shadow: 0 2px 5px rgba(0,0,0,.1); }
@@ -15,23 +15,36 @@
            cursor: pointer; font-weight: bold; margin: 8px 5px 0 0; color: #fff; }
   .green { background: #25D366; } .red { background: #dc3545; }
   .blue { background: #0d6efd; } .gray { background: #6c757d; }
+  .purple { background: #6f42c1; }
   table { width: 100%; border-collapse: collapse; }
   th, td { padding: 8px; border-bottom: 1px solid #eee; text-align: left;
-           font-size: 14px; }
+           font-size: 13px; }
   th { background: #075E54; color: #fff; }
-  .badge { padding: 3px 8px; border-radius: 4px; font-size: 12px; color: #fff; }
+  .badge { padding: 3px 8px; border-radius: 4px; font-size: 11px; color: #fff; }
   .ok { background: #25D366; } .fail { background: #dc3545; }
+  .pend { background: #ffc107; color:#000; }
   .run { background: #25D366; } .stop { background: #6c757d; }
   .hint { background: #fff3cd; padding: 12px; border-radius: 8px;
           font-size: 13px; margin-bottom: 15px; border-left: 4px solid #ffc107; }
+  .proof img { max-width: 100%; border-radius: 8px; border: 2px solid #25D366; }
+  .lookup-head { display:flex; align-items:center; gap:15px; }
+  .lookup-head img { width:70px; height:70px; border-radius:50%; object-fit:cover;
+                     border:2px solid #25D366; background:#eee; }
+  .msg-list { max-height: 320px; overflow-y: auto; margin-top: 10px;
+              background:#ece5dd; padding:10px; border-radius:8px; }
+  .msg { padding:6px 10px; margin:4px 0; border-radius:8px; max-width:80%;
+         font-size:13px; word-wrap:break-word; }
+  .msg.in { background:#fff; }
+  .msg.out { background:#dcf8c6; margin-left:auto; }
+  .msg small { display:block; color:#777; font-size:10px; margin-top:2px; }
 </style>
 </head>
 <body>
-  <h1>📱 WhatsApp Report Live Dashboard</h1>
+  <h1>📱 WhatsApp Report + Number Data</h1>
 
   <div class="hint">
-    <b>Pehli baar:</b> "Browser Kholo" dabao → WhatsApp Web mein QR scan karo →
-    login ke baad dashboard use karo.
+    <b>Pehli baar:</b> <a href="/qr" target="_blank">/qr</a> kholo → QR scan karo.
+    Phir number daal kar <b>🔍 Number Data Dekho</b> ya report bhejo.
   </div>
 
   <div class="card">
@@ -41,57 +54,133 @@
     <label>Report Message</label>
     <input id="message" value="Daily Report OK">
 
-    <label>Interval (seconds) — Continuous mode</label>
+    <label>Interval (seconds)</label>
     <input id="interval" type="number" value="30" min="10">
 
     <div>
-      <button class="gray" onclick="openBrowser()">🌐 Browser Kholo (QR Scan)</button>
-      <button class="blue" onclick="sendOnce()">📤 Ek Report Bhejo</button>
+      <button class="gray" onclick="openQR()">📷 QR Page</button>
+      <button class="purple" onclick="lookupNumber()">🔍 Number Data Dekho</button>
+      <button class="blue" onclick="sendOnce()">📤 Ek Report Bhejo (Real)</button>
       <button class="green" onclick="startContinuous()">▶️ Start</button>
       <button class="red" onclick="stopContinuous()">⏹️ Stop</button>
+      <button class="gray" onclick="resetBrowser()">♻️ Reset Browser</button>
     </div>
 
     <p style="margin-top:12px;">Status:
-      <span id="status-badge" class="badge stop">Stopped</span></p>
+      <span id="status-badge" class="badge stop">Stopped</span>
+      &nbsp; | &nbsp; Login:
+      <span id="login-badge" class="badge fail">Not Logged In</span>
+    </p>
     <p id="msg-line" style="color:#075E54;font-weight:bold;"></p>
   </div>
 
   <div class="card">
-    <h3>📊 Live Reports</h3>
+    <h3>👤 Number Data</h3>
+    <div id="lookup-result" style="color:#888;font-size:14px">
+      Number daal kar "🔍 Number Data Dekho" dabao...
+    </div>
+  </div>
+
+  <div class="card proof">
+    <h3>✅ Last Real Proof Screenshot</h3>
+    <p style="color:#666;font-size:13px">Send ya Lookup ke baad ka real screenshot</p>
+    <img id="proof-img" src="" alt="Proof screenshot yahan dikhegi" />
+  </div>
+
+  <div class="card">
+    <h3>📊 Live Reports (Real Verification)</h3>
     <table>
       <thead>
-        <tr><th>Phone</th><th>Time Taken</th><th>Status</th><th>Timestamp</th></tr>
+        <tr><th>Phone</th><th>Time</th><th>Real Status</th><th>Detail / Token</th><th>Timestamp</th></tr>
       </thead>
       <tbody id="report-body">
-        <tr><td colspan="4" style="text-align:center;color:#888">Abhi koi report nahi...</td></tr>
+        <tr><td colspan="5" style="text-align:center;color:#888">Abhi koi report nahi...</td></tr>
       </tbody>
     </table>
   </div>
 
 <script>
 function showMsg(t){ document.getElementById('msg-line').innerText = t; }
+function openQR(){ window.open('/qr', '_blank'); }
+function esc(s){
+  return (s||'').replace(/[&<>"']/g, c => ({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  }[c]));
+}
+function badgeClass(s){
+  if (s.startsWith('Sent') || s.startsWith('Delivered')) return 'badge ok';
+  if (s.startsWith('Pending')) return 'badge pend';
+  return 'badge fail';
+}
 
-async function openBrowser() {
-  showMsg('Browser khol raha hoon... QR scan karo...');
-  const res = await fetch('/open_browser', {method: 'POST'});
+function renderLookup(d){
+  const box = document.getElementById('lookup-result');
+  if (d.error) {
+    box.innerHTML = `<p style="color:#dc3545"><b>❌ ${esc(d.error)}</b></p>`;
+    return;
+  }
+  const pic = (d.profile_pic && d.profile_pic.startsWith('http'))
+    ? `<img src="${esc(d.profile_pic)}" onerror="this.style.display='none'"/>`
+    : `<img src="" alt="No Pic"/>`;
+  const msgs = (d.messages || []).map(m => `
+    <div class="msg ${m.direction}">
+      ${esc(m.text)}
+      ${m.meta ? `<small>${esc(m.meta)}</small>` : ''}
+    </div>`).join('');
+
+  box.innerHTML = `
+    <div class="lookup-head">
+      ${pic}
+      <div>
+        <div style="font-size:18px;font-weight:bold">${esc(d.name || '(No name)')}</div>
+        <div style="color:#666">${esc(d.phone)}</div>
+        <div style="color:#075E54;font-size:13px;margin-top:4px">
+          ${d.valid ? '✅ WhatsApp par hai' : '❌ ' + esc(d.note || 'Invalid')}
+        </div>
+      </div>
+    </div>
+    ${d.about ? `<p style="margin-top:10px"><b>About / Status:</b> ${esc(d.about)}</p>` : ''}
+    ${d.note && d.valid ? `<p style="color:#dc3545">${esc(d.note)}</p>` : ''}
+    <p style="font-size:12px;color:#888">Time: ${d.duration} sec</p>
+    <h4 style="margin-bottom:5px">Recent Messages (${(d.messages||[]).length})</h4>
+    <div class="msg-list">${msgs || '<span style="color:#888">Koi message nahi mila</span>'}</div>
+  `;
+}
+
+async function lookupNumber() {
+  const phone = document.getElementById('phone').value.trim();
+  if (!phone) return alert('Number daalo');
+  showMsg('Number ka data la raha hoon...');
+  const res = await fetch('/lookup', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({phone})
+  });
   const d = await res.json();
-  showMsg(d.success ? '✅ Browser khul gaya. Login check karo.'
-                    : '❌ Error: ' + d.error);
+  renderLookup(d);
+  showMsg(d.error ? '❌ ' + d.error
+                  : (d.valid ? `✅ Data loaded (${d.duration} sec)`
+                             : `⚠️ ${d.note || 'Invalid'}`));
+  if (!d.error) {
+    document.getElementById('proof-img').src = '/proof.png?t=' + Date.now();
+  }
 }
 
 async function sendOnce() {
   const phone = document.getElementById('phone').value.trim();
   const message = document.getElementById('message').value.trim();
   if (!phone) return alert('Phone number daalo');
-  showMsg('Report bhej raha hoon...');
+  showMsg('Real report bhej raha hoon... verify kar raha hoon...');
   const res = await fetch('/send_once', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({phone, message})
   });
   const d = await res.json();
   if (d.error) { showMsg('❌ ' + d.error); return; }
-  showMsg(d.success ? `✅ Report lagi (${d.duration} sec)`
-                    : `❌ Fail: ${d.status}`);
+  showMsg(d.success
+    ? `✅ REAL Sent: ${d.real_status} (${d.duration} sec)`
+    : `❌ FAIL: ${d.real_status} — ${d.detail}`);
+  if (d.proof_url) document.getElementById('proof-img').src = d.proof_url;
+  refresh();
 }
 
 async function startContinuous() {
@@ -104,7 +193,7 @@ async function startContinuous() {
     body: JSON.stringify({phone, message, interval})
   });
   const d = await res.json();
-  showMsg(d.error ? '❌ ' + d.error : '✅ Continuous mode chalu');
+  showMsg(d.error ? '❌ ' + d.error : '✅ Continuous mode chalu (real verify)');
 }
 
 async function stopContinuous() {
@@ -112,17 +201,23 @@ async function stopContinuous() {
   showMsg('⏹️ Band ho gaya');
 }
 
+async function resetBrowser() {
+  await fetch('/reset_browser', {method: 'POST'});
+  showMsg('♻️ Browser reset. /qr se dobara login karo.');
+}
+
 async function refresh() {
   const reports = await (await fetch('/live_reports')).json();
   const body = document.getElementById('report-body');
   if (reports.length === 0) {
-    body.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888">Abhi koi report nahi...</td></tr>';
+    body.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#888">Abhi koi report nahi...</td></tr>';
   } else {
     body.innerHTML = reports.map(r => `
       <tr>
-        <td>${r.phone}</td>
+        <td>${esc(r.phone)}</td>
         <td><b>${r.duration_seconds} sec</b></td>
-        <td><span class="badge ${r.status==='Success'?'ok':'fail'}">${r.status}</span></td>
+        <td><span class="${badgeClass(r.status)}">${esc(r.status)}</span></td>
+        <td>${esc(r.detail || '-')}<br><small style="color:#888">ID:${esc(r.token||'')}</small></td>
         <td>${r.timestamp}</td>
       </tr>`).join('');
   }
@@ -130,6 +225,14 @@ async function refresh() {
   const b = document.getElementById('status-badge');
   b.textContent = s.running ? `Running (har ${s.config.interval}s)` : 'Stopped';
   b.className = 'badge ' + (s.running ? 'run' : 'stop');
+
+  const lb = document.getElementById('login-badge');
+  lb.textContent = s.logged_in ? 'Logged In' : 'Not Logged In';
+  lb.className = 'badge ' + (s.logged_in ? 'ok' : 'fail');
+
+  if (s.proof_time) {
+    document.getElementById('proof-img').src = '/proof.png?t=' + s.proof_time;
+  }
 }
 
 setInterval(refresh, 2000);
