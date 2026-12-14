@@ -12,23 +12,30 @@
   label { display: block; margin-top: 10px; font-weight: bold; font-size: 14px; }
   input { width: 100%; padding: 10px; box-sizing: border-box; margin-top: 5px;
           border: 1px solid #ccc; border-radius: 5px; font-size: 15px; }
-  button { border: none; padding: 10px 18px; border-radius: 5px;
-           cursor: pointer; font-weight: bold; margin: 8px 5px 0 0; color: #fff; }
+  button { border: none; padding: 10px 16px; border-radius: 5px;
+           cursor: pointer; font-weight: bold; margin: 8px 5px 0 0; color: #fff;
+           font-size: 13px; }
   button:disabled { opacity: 0.55; cursor: not-allowed; }
-  .green { background: #25D366; } .red { background: #dc3545; }
-  .blue { background: #0d6efd; } .gray { background: #6c757d; }
+  .green { background: #25D366; color: #111; }
+  .teal { background: #075E54; }
+  .red { background: #dc3545; }
+  .blue { background: #0d6efd; }
+  .gray { background: #6c757d; }
   .purple { background: #6f42c1; }
   table { width: 100%; border-collapse: collapse; }
   th, td { padding: 8px; border-bottom: 1px solid #eee; text-align: left; font-size: 13px; }
   th { background: #075E54; color: #fff; }
   .badge { padding: 3px 8px; border-radius: 4px; font-size: 11px; color: #fff; display: inline-block; }
-  .ok { background: #25D366; } .fail { background: #dc3545; }
-  .pend { background: #ffc107; color:#000; }
-  .run { background: #25D366; } .stop { background: #6c757d; }
+  .ok { background: #25D366; color: #111; font-weight: bold; }
+  .fail { background: #dc3545; }
+  .pend { background: #ffc107; color: #000; font-weight: bold; }
+  .run { background: #25D366; color: #111; font-weight: bold; }
+  .stop { background: #6c757d; }
   .hint { background: #fff3cd; padding: 12px; border-radius: 8px;
-          font-size: 13px; margin-bottom: 15px; border-left: 4px solid #ffc107; }
+          font-size: 13px; margin-bottom: 15px; border-left: 4px solid #ffc107;
+          line-height: 1.5; }
   .live-bar { background: #eef6ff; border-left: 4px solid #0d6efd;
-              padding: 10px 12px; border-radius: 6px; margin-top: 10px; font-size: 13px; }
+              padding: 10px 12px; border-radius: 6px; margin-top: 12px; font-size: 13px; }
   .step-feed { max-height: 150px; overflow-y: auto; background: #fafafa;
                border: 1px solid #e5e7eb; border-radius: 6px; padding: 8px 10px;
                margin-top: 8px; font-size: 12px; }
@@ -38,30 +45,30 @@
              padding: 10px 12px; border-radius: 6px; font-size: 12px;
              white-space: pre-wrap; margin-top: 10px; display: none; }
   .proof img { max-width: 100%; border-radius: 8px; border: 2px solid #25D366; display: none; }
-  .lookup-head { display:flex; align-items:center; gap:15px; }
-  .lookup-head img { width:70px; height:70px; border-radius:50%; object-fit:cover;
-                     border:2px solid #25D366; background:#eee; }
+  .lookup-head { display: flex; align-items: center; gap: 15px; }
+  .lookup-head img { width: 70px; height: 70px; border-radius: 50%; object-fit: cover;
+                     border: 2px solid #25D366; background: #eee; }
   .msg-list { max-height: 320px; overflow-y: auto; margin-top: 10px;
-              background:#ece5dd; padding:10px; border-radius:8px; }
-  .msg { padding:6px 10px; margin:4px 0; border-radius:8px; max-width:80%;
-         font-size:13px; word-wrap:break-word; }
-  .msg.in { background:#fff; }
-  .msg.out { background:#dcf8c6; margin-left:auto; }
-  .msg small { display:block; color:#777; font-size:10px; margin-top:2px; }
+              background: #ece5dd; padding: 10px; border-radius: 8px; }
+  .msg { padding: 6px 10px; margin: 4px 0; border-radius: 8px; max-width: 80%;
+         font-size: 13px; word-wrap: break-word; }
+  .msg.in { background: #fff; }
+  .msg.out { background: #dcf8c6; margin-left: auto; }
+  .msg small { display: block; color: #777; font-size: 10px; margin-top: 2px; }
 </style>
 </head>
 <body>
-  <h1>⚡ Smart Live WhatsApp Report + Contact Data</h1>
+  <h1>⚡ Smart Live WhatsApp Report + Profile Data</h1>
 
   <div class="hint">
     <b>Kaise kaam karta hai:</b><br>
-    1. <a href="/qr" target="_blank">/qr</a> khol kar sender WhatsApp se QR scan karo (normal WhatsApp ho ya WhatsApp Business, target number dono par report/data chalega).<br>
-    2. Target number daalo (jaise <code>9336946133</code> ya <code>+919336946133</code>) aur <b>Dusre ko Report Bhejo</b> ya <b>Dusre ka Data Dekho</b> dabao.<br>
-    3. Neeche <b>Live Activity</b> aur <b>Live Reports</b> mein real-time status aata rahega.
+    1. Pehle <b>🔢 Pair Code</b> ya <b>📷 QR Login</b> se <b>apna WhatsApp account</b> link karo (dusre ka number pair karne ki zaroorat nahi hai).<br>
+    2. Neeche box mein <b>jisko report bhejni hai ya jiski profile/business info dekhni hai uska number</b> daalo (jaise <code>9336946133</code> ya <code>+919336946133</code>).<br>
+    3. <b>📤 Live Report Bhejo</b> ya <b>🔍 Profile & Business Data</b> dabao — live status aur report neeche dashboard mein dikhengi.
   </div>
 
   <div class="card">
-    <label>👉 Target WhatsApp Number (Recipient)</label>
+    <label>👉 Target WhatsApp Number (Jisko report bhejni hai / jiska data dekhna hai)</label>
     <input id="phone" placeholder="+919336946133" value="+91">
 
     <label>Report Message</label>
@@ -71,8 +78,9 @@
     <input id="interval" type="number" value="30" min="10">
 
     <div>
+      <button class="teal" onclick="openPair()">🔢 Pair Code</button>
       <button class="gray" onclick="openQR()">📷 QR Login</button>
-      <button id="btn-lookup" class="purple" onclick="lookupNumber()">🔍 Contact & Business Data</button>
+      <button id="btn-lookup" class="purple" onclick="lookupNumber()">🔍 Profile & Business Data</button>
       <button id="btn-send" class="blue" onclick="sendOnce()">📤 Live Report Bhejo</button>
       <button id="btn-start" class="green" onclick="startContinuous()">▶️ Continuous Start</button>
       <button id="btn-stop" class="red" onclick="stopContinuous()">⏹️ Stop</button>
@@ -97,9 +105,9 @@
   </div>
 
   <div class="card">
-    <h3>👤 Contact / Business Number Data</h3>
+    <h3>👤 Target Number Profile & Business Data</h3>
     <div id="lookup-result" style="color:#888;font-size:14px">
-      Number daal kar "🔍 Contact & Business Data" dabao...
+      Number daal kar "🔍 Profile & Business Data" dabao...
     </div>
   </div>
 
@@ -137,6 +145,10 @@ function showError(errText) {
   }
   box.style.display = 'block';
   box.textContent = errText;
+}
+
+function openPair() {
+  window.open('/pair', '_blank');
 }
 
 function openQR() {
@@ -229,7 +241,7 @@ function renderLookup(d) {
       </div>
     </div>
     ${d.about ? `<p style="margin-top:10px"><b>About / Info:</b> ${esc(d.about)}</p>` : ''}
-    ${bizItems ? `<div style="margin-top:8px"><b>Contact / Business Details:</b><ul style="margin:6px 0 0 18px;font-size:13px">${bizItems}</ul></div>` : ''}
+    ${bizItems ? `<div style="margin-top:8px"><b>Profile / Business Details:</b><ul style="margin:6px 0 0 18px;font-size:13px">${bizItems}</ul></div>` : ''}
     ${d.note && d.valid ? `<p style="color:#dc3545">${esc(d.note)}</p>` : ''}
     <p style="font-size:12px;color:#888">Time: ${esc(d.duration)} sec</p>
     <h4 style="margin-bottom:5px">Recent Messages (${(d.messages || []).length})</h4>
@@ -243,7 +255,7 @@ async function lookupNumber() {
   const btn = document.getElementById('btn-lookup');
   btn.disabled = true;
   showError('');
-  showMsg('Contact & business data fetch ho raha hai...');
+  showMsg('Profile & business data fetch ho raha hai...');
 
   try {
     const { data: d } = await safeJsonFetch('/lookup', {
@@ -349,7 +361,7 @@ async function resetBrowser() {
   try {
     await safeJsonFetch('/reset_browser', { method: 'POST' });
     lastRenderedProofTime = 0;
-    showMsg('♻️ Browser reset. /qr se dobara scan karo.');
+    showMsg('♻️ Browser reset. /pair ya /qr se dobara link karo.');
     await refresh();
   } catch (e) {
     showError(String(e));
