@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>WhatsApp Real Report + Number Data Dashboard</title>
+<title>WhatsApp Report + Number Data</title>
 <style>
   body { font-family: Arial; max-width: 950px; margin: 20px auto;
          padding: 10px; background: #f0f2f5; }
@@ -17,8 +17,7 @@
   .blue { background: #0d6efd; } .gray { background: #6c757d; }
   .purple { background: #6f42c1; }
   table { width: 100%; border-collapse: collapse; }
-  th, td { padding: 8px; border-bottom: 1px solid #eee; text-align: left;
-           font-size: 13px; }
+  th, td { padding: 8px; border-bottom: 1px solid #eee; text-align: left; font-size: 13px; }
   th { background: #075E54; color: #fff; }
   .badge { padding: 3px 8px; border-radius: 4px; font-size: 11px; color: #fff; }
   .ok { background: #25D366; } .fail { background: #dc3545; }
@@ -40,44 +39,46 @@
 </style>
 </head>
 <body>
-  <h1>📱 WhatsApp Report + Number Data</h1>
+  <h1>📱 WhatsApp Report + Dusre ka Number Data</h1>
 
   <div class="hint">
-    <b>Pehli baar:</b> <a href="/qr" target="_blank">/qr</a> kholo → QR scan karo.
-    Phir number daal kar <b>🔍 Number Data Dekho</b> ya report bhejo.
+    <b>Kaise kaam karta hai:</b><br>
+    1. <a href="/qr" target="_blank">/qr</a> par jaakar <b>sender account</b> ka QR scan karo (ek baar).<br>
+    2. Neeche box mein <b>DUSRE ka number</b> daalo (jisko report bhejni hai ya jiska data chahiye).<br>
+    3. "Ek Report Bhejo" ya "Number Data Dekho" dabao.
   </div>
 
   <div class="card">
-    <label>WhatsApp Number</label>
+    <label>👉 Dusre ka WhatsApp Number (Recipient)</label>
     <input id="phone" placeholder="+919876543210" value="+91">
 
-    <label>Report Message</label>
+    <label>Report Message (jo dusre ko jayega)</label>
     <input id="message" value="Daily Report OK">
 
     <label>Interval (seconds)</label>
     <input id="interval" type="number" value="30" min="10">
 
     <div>
-      <button class="gray" onclick="openQR()">📷 QR Page</button>
-      <button class="purple" onclick="lookupNumber()">🔍 Number Data Dekho</button>
-      <button class="blue" onclick="sendOnce()">📤 Ek Report Bhejo (Real)</button>
-      <button class="green" onclick="startContinuous()">▶️ Start</button>
+      <button class="gray" onclick="openQR()">📷 QR Login (Sender)</button>
+      <button class="purple" onclick="lookupNumber()">🔍 Dusre ka Data Dekho</button>
+      <button class="blue" onclick="sendOnce()">📤 Dusre ko Report Bhejo</button>
+      <button class="green" onclick="startContinuous()">▶️ Continuous Start</button>
       <button class="red" onclick="stopContinuous()">⏹️ Stop</button>
       <button class="gray" onclick="resetBrowser()">♻️ Reset Browser</button>
     </div>
 
     <p style="margin-top:12px;">Status:
       <span id="status-badge" class="badge stop">Stopped</span>
-      &nbsp; | &nbsp; Login:
+      &nbsp; | &nbsp; Sender Login:
       <span id="login-badge" class="badge fail">Not Logged In</span>
     </p>
     <p id="msg-line" style="color:#075E54;font-weight:bold;"></p>
   </div>
 
   <div class="card">
-    <h3>👤 Number Data</h3>
+    <h3>👤 Dusre ka Number Data</h3>
     <div id="lookup-result" style="color:#888;font-size:14px">
-      Number daal kar "🔍 Number Data Dekho" dabao...
+      Number daal kar "🔍 Dusre ka Data Dekho" dabao...
     </div>
   </div>
 
@@ -88,10 +89,10 @@
   </div>
 
   <div class="card">
-    <h3>📊 Live Reports (Real Verification)</h3>
+    <h3>📊 Live Reports (Dusre ko bheji gayi)</h3>
     <table>
       <thead>
-        <tr><th>Phone</th><th>Time</th><th>Real Status</th><th>Detail / Token</th><th>Timestamp</th></tr>
+        <tr><th>Recipient (Dusre ka No.)</th><th>Time</th><th>Real Status</th><th>Detail / Token</th><th>Timestamp</th></tr>
       </thead>
       <tbody id="report-body">
         <tr><td colspan="5" style="text-align:center;color:#888">Abhi koi report nahi...</td></tr>
@@ -149,8 +150,8 @@ function renderLookup(d){
 
 async function lookupNumber() {
   const phone = document.getElementById('phone').value.trim();
-  if (!phone) return alert('Number daalo');
-  showMsg('Number ka data la raha hoon...');
+  if (!phone) return alert('Dusre ka number daalo');
+  showMsg('Dusre ke number ka data la raha hoon...');
   const res = await fetch('/lookup', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({phone})
@@ -168,8 +169,8 @@ async function lookupNumber() {
 async function sendOnce() {
   const phone = document.getElementById('phone').value.trim();
   const message = document.getElementById('message').value.trim();
-  if (!phone) return alert('Phone number daalo');
-  showMsg('Real report bhej raha hoon... verify kar raha hoon...');
+  if (!phone) return alert('Dusre ka number daalo');
+  showMsg('Dusre ko report bhej raha hoon... verify kar raha hoon...');
   const res = await fetch('/send_once', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({phone, message})
@@ -177,7 +178,7 @@ async function sendOnce() {
   const d = await res.json();
   if (d.error) { showMsg('❌ ' + d.error); return; }
   showMsg(d.success
-    ? `✅ REAL Sent: ${d.real_status} (${d.duration} sec)`
+    ? `✅ REAL Sent to ${phone}: ${d.real_status} (${d.duration} sec)`
     : `❌ FAIL: ${d.real_status} — ${d.detail}`);
   if (d.proof_url) document.getElementById('proof-img').src = d.proof_url;
   refresh();
@@ -187,13 +188,13 @@ async function startContinuous() {
   const phone = document.getElementById('phone').value.trim();
   const message = document.getElementById('message').value.trim();
   const interval = document.getElementById('interval').value;
-  if (!phone) return alert('Phone number daalo');
+  if (!phone) return alert('Dusre ka number daalo');
   const res = await fetch('/start', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({phone, message, interval})
   });
   const d = await res.json();
-  showMsg(d.error ? '❌ ' + d.error : '✅ Continuous mode chalu (real verify)');
+  showMsg(d.error ? '❌ ' + d.error : '✅ Continuous mode chalu (dusre ko report jayegi)');
 }
 
 async function stopContinuous() {
