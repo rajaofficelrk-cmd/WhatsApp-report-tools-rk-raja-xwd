@@ -1,10 +1,18 @@
 import os
 import time
 import uuid
+import shutil
 import threading
 import urllib.parse
 import traceback
 from flask import Flask, request, jsonify, send_from_directory, Response
+
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
 
 app = Flask(__name__, static_folder='.')
 
@@ -38,7 +46,7 @@ report_logs = []
 is_running = False
 current_config = {}
 lock = threading.Lock()
-browser_lock = threading.RLock()   # RLock — warna nested lock deadlock karega
+browser_lock = threading.RLock()
 _browser = None
 last_error = ""
 logged_in_cache = False
@@ -52,10 +60,29 @@ def find_chrome_binary():
     return None
 
 
+def _clear_stale_profile_locks():
+    for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        p = os.path.join(USER_DATA_DIR, lock_name)
+        if os.path.exists(p) or os.path.islink(p):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+
+
+def _quit_browser_locked():
+    global _browser
+    if _browser is not None:
+        try:
+            _browser.quit()
+        except Exception:
+            pass
+        _browser = None
+
+
 def _init_browser_locked():
     global _browser
-    from selenium import webdriver
-    from selenium.webdriver.chrome.options import Options
+    _clear_stale_profile_locks()
 
     opts = Options()
     binary = find_chrome_binary()
@@ -70,7 +97,10 @@ def _init_browser_locked():
     opts.add_argument("--disable-blink-features=AutomationControlled")
     opts.add_argument("--disable-notifications")
     opts.add_argument("--disable-popup-blocking")
-    opts.add_argument("--lang=en-US")
+    opts.add_argument(
+        "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
     if HEADLESS:
         opts.add_argument("--headless=new")
 
@@ -78,54 +108,59 @@ def _init_browser_locked():
     opts.add_experimental_option("useAutomationExtension", False)
 
     _browser = webdriver.Chrome(options=opts)
+    _browser.set_page_load_timeout(60)
     _browser.get("https://web.whatsapp.com")
-    time.sleep(5)
+
+    # Wait until either chat list (#side) or QR canvas appears
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        try:
+            if _browser.find_elements(By.ID, "side") or _browser.find_elements(By.CSS_SELECTOR, "canvas"):
+                break
+        except Exception:
+            pass
+        time.sleep(0.5)
 
 
 def get_browser(force_new=False):
     global _browser
     with browser_lock:
-        if force_new and _browser is not None:
-            try:
-                _browser.quit()
-            except Exception:
-                pass
-            _browser = None
+        if force_new:
+            _quit_browser_locked()
 
         if _browser is not None:
             try:
                 _ = _browser.current_url
                 return _browser
             except Exception:
-                _browser = None
+                _quit_browser_locked()
 
         _init_browser_locked()
         return _browser
 
 
 def is_whatsapp_logged_in(driver):
-    from selenium.webdriver.common.by import By
     try:
-        driver.find_element(By.ID, "side")
-        return True
-    except Exception:
-        try:
-            driver.find_element(By.CSS_SELECTOR, 'div[contenteditable="true"]')
+        if driver.find_elements(By.ID, "side"):
             return True
-        except Exception:
+        if driver.find_elements(By.CSS_SELECTOR, 'div[aria-label="Chat list"]'):
+            return True
+        if driver.find_elements(By.CSS_SELECTOR, "canvas"):
             return False
+        return False
+    except Exception:
+        return False
 
 
 def save_qr_screenshot(driver):
-    from selenium.webdriver.common.by import By
     try:
-        canvas = driver.find_element(By.CSS_SELECTOR, "canvas[aria-label*='Scan'], canvas")
-        canvas.screenshot(QR_FILE)
+        canvases = driver.find_elements(By.CSS_SELECTOR, "canvas")
+        if canvases:
+            canvases[0].screenshot(QR_FILE)
+            return
+        driver.save_screenshot(QR_FILE)
     except Exception:
-        try:
-            driver.save_screenshot(QR_FILE)
-        except Exception:
-            pass
+        pass
 
 
 def save_proof_screenshot(driver):
@@ -138,49 +173,95 @@ def save_proof_screenshot(driver):
 
 
 def normalize_phone(raw):
+    """
+    Returns (display_phone_with_plus, wa_digits_only) or (None, None).
+    Defaults 10-digit numbers to India (+91).
+    """
     digits = "".join(ch for ch in str(raw) if ch.isdigit())
-    raw_s = str(raw).strip()
     if len(digits) == 10:
         digits = "91" + digits
-    elif len(digits) == 12 and digits.startswith("91"):
-        pass
-    elif len(digits) > 12 and raw_s.startswith("+"):
-        pass
-    else:
-        if raw_s.startswith("+"):
-            return "+" + digits
-        return None
-    if len(digits) < 10 or len(digits) > 15:
-        return None
-    return "+" + digits
+    if len(digits) < 11 or len(digits) > 15:
+        return None, None
+    return "+" + digits, digits
 
 
 def _invalid_xpath():
     return (
-        '//*[contains(text(), "Phone number shared via url is invalid") '
-        'or contains(text(), "isn\'t on WhatsApp") '
-        'or contains(text(), "not on WhatsApp") '
-        'or contains(text(), "Invalid")]'
+        '//*[contains(translate(text(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "phone number shared via url is invalid") '
+        'or contains(translate(text(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "isn\'t on whatsapp") '
+        'or contains(translate(text(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "not on whatsapp")]'
     )
+
+
+def _find_compose_box(driver):
+    selectors = [
+        '//footer//div[@contenteditable="true" and @role="textbox"]',
+        '//footer//div[@contenteditable="true"]',
+        '//div[@id="main"]//div[@contenteditable="true" and @role="textbox"]',
+        '//div[@id="main"]//div[@contenteditable="true"]',
+    ]
+    for xp in selectors:
+        els = driver.find_elements(By.XPATH, xp)
+        if els:
+            return els[-1]
+    return None
+
+
+def _click_send_button(driver, msgbox):
+    send_selectors = [
+        '//footer//button[@aria-label="Send"]',
+        '//footer//span[@data-icon="send"]/ancestor::button[1]',
+        '//footer//span[@data-icon="send"]',
+        '//button[@data-testid="compose-btn-send"]',
+    ]
+    for xp in send_selectors:
+        btns = driver.find_elements(By.XPATH, xp)
+        if btns:
+            try:
+                btns[-1].click()
+                return True
+            except Exception:
+                try:
+                    driver.execute_script("arguments[0].click();", btns[-1])
+                    return True
+                except Exception:
+                    pass
+    try:
+        msgbox.send_keys(Keys.ENTER)
+        return True
+    except Exception:
+        return False
+
+
+def _record_log(phone_disp, status, detail, token, dur):
+    with lock:
+        report_logs.insert(0, {
+            "phone": phone_disp,
+            "status": status,
+            "detail": detail,
+            "token": token,
+            "duration_seconds": dur,
+            "timestamp": time.strftime("%H:%M:%S"),
+        })
+        if len(report_logs) > 200:
+            report_logs.pop()
 
 
 # ----------------- REAL SEND -----------------
 def send_one_real(phone, message):
     global last_error, logged_in_cache
 
-    from selenium.webdriver.common.by import By
-    from selenium.webdriver.support.ui import WebDriverWait
-    from selenium.webdriver.support import expected_conditions as EC
-
     start = time.time()
     status = "Failed"
     detail = ""
-
-    norm = normalize_phone(phone)
-    if not norm:
-        return round(time.time() - start, 2), "Invalid Number", "Phone format galat hai"
-
     token = uuid.uuid4().hex[:6].upper()
+
+    disp_phone, wa_digits = normalize_phone(phone)
+    if not wa_digits:
+        dur = round(time.time() - start, 2)
+        _record_log(str(phone).strip() or "Unknown", "Invalid Number", "Phone format galat hai (10 digits ya country code daalo)", token, dur)
+        return dur, "Invalid Number", "Phone format galat hai"
+
     full_msg = f"{message} [ID:{token}]"
 
     with browser_lock:
@@ -188,30 +269,25 @@ def send_one_real(phone, message):
             driver = get_browser()
 
             if not is_whatsapp_logged_in(driver):
-                logged_in_cache = False
+                with lock:
+                    logged_in_cache = False
                 save_qr_screenshot(driver)
                 raise RuntimeError("WhatsApp logged in nahi hai. /qr par QR scan karo.")
 
-            logged_in_cache = True
+            with lock:
+                logged_in_cache = True
 
             url = (
                 "https://web.whatsapp.com/send"
-                f"?phone={urllib.parse.quote(norm)}"
+                f"?phone={wa_digits}"
                 f"&text={urllib.parse.quote(full_msg)}"
             )
             driver.get(url)
 
-            wait = WebDriverWait(driver, 25)
-
-            msgbox_xpath = (
-                '//footer//div[@contenteditable="true"] | '
-                '//div[@contenteditable="true"][@data-tab="10"]'
-            )
-
             msgbox = None
             invalid_found = False
+            deadline = time.time() + 35
 
-            deadline = time.time() + 25
             while time.time() < deadline:
                 try:
                     if driver.find_elements(By.XPATH, _invalid_xpath()):
@@ -219,13 +295,15 @@ def send_one_real(phone, message):
                         break
                 except Exception:
                     pass
+
                 try:
-                    boxes = driver.find_elements(By.XPATH, msgbox_xpath)
-                    if boxes:
-                        msgbox = boxes[-1]
+                    box = _find_compose_box(driver)
+                    if box is not None and box.is_displayed():
+                        msgbox = box
                         break
                 except Exception:
                     pass
+
                 time.sleep(0.5)
 
             if invalid_found:
@@ -236,36 +314,27 @@ def send_one_real(phone, message):
                 save_proof_screenshot(driver)
                 raise RuntimeError("Message box load nahi hua (timeout)")
 
-            current_text = ""
+            # Ensure text is actually present in compose box
             try:
-                current_text = msgbox.get_attribute("textContent") or msgbox.text or ""
+                driver.execute_script("arguments[0].focus();", msgbox)
+                msgbox.click()
             except Exception:
                 pass
+            time.sleep(0.3)
 
+            current_text = (msgbox.get_attribute("textContent") or msgbox.text or "").strip()
             if token not in current_text:
-                try:
-                    msgbox.click()
-                except Exception:
-                    pass
-                try:
-                    msgbox.send_keys(full_msg)
-                    time.sleep(1)
-                except Exception:
-                    driver.execute_script(
-                        "arguments[0].innerText = arguments[1];",
-                        msgbox, full_msg
-                    )
-                    time.sleep(1)
+                # Clear any partial text and type cleanly
+                msgbox.send_keys(Keys.CONTROL + "a")
+                msgbox.send_keys(Keys.BACKSPACE)
+                msgbox.send_keys(full_msg)
+                time.sleep(0.8)
 
-            send_btn = wait.until(EC.element_to_be_clickable((
-                By.XPATH,
-                '//span[@data-icon="send"] | //div[@aria-label="Send"] | //button[@aria-label="Send"]'
-            )))
-            send_btn.click()
+            if not _click_send_button(driver, msgbox):
+                raise RuntimeError("Send button click nahi ho paya")
 
-            bubble_xpath = (
-                f'//div[contains(@class,"message-out")][contains(., "{token}")]'
-            )
+            # Wait for outgoing message bubble containing token
+            bubble_xpath = f'//div[contains(@class,"message-out")][.//*[contains(text(), "{token}")]]'
             WebDriverWait(driver, 20).until(
                 EC.presence_of_element_located((By.XPATH, bubble_xpath))
             )
@@ -274,10 +343,9 @@ def send_one_real(phone, message):
 
             tick_status = "Sent ✓"
             try:
-                last_out = driver.find_elements(By.XPATH, '//div[contains(@class,"message-out")]')
-                if last_out:
-                    bubble = last_out[-1]
-                    html = bubble.get_attribute("outerHTML") or ""
+                bubbles = driver.find_elements(By.XPATH, bubble_xpath)
+                if bubbles:
+                    html = bubbles[-1].get_attribute("outerHTML") or ""
                     if "msg-dblcheck" in html:
                         tick_status = "Delivered ✓✓"
                     elif "msg-check" in html:
@@ -288,42 +356,28 @@ def send_one_real(phone, message):
                 pass
 
             status = tick_status
-            detail = f"Verified bubble ID:{token}"
+            detail = f"Sent to {disp_phone} (ID:{token})"
             save_proof_screenshot(driver)
 
         except Exception as e:
-            detail = str(e)[:180]
-            last_error = f"{detail}\n{traceback.format_exc()[-300:]}"
+            detail = str(e)[:200]
+            with lock:
+                last_error = f"{detail}\n{traceback.format_exc()[-400:]}"
             print(">>> SEND ERROR:", last_error)
 
-            if "invalid session" in detail.lower() or "chrome not reachable" in detail.lower():
-                try:
-                    _browser.quit()
-                except Exception:
-                    pass
-                globals()["_browser"] = None
+            low = detail.lower()
+            if "invalid session" in low or "chrome not reachable" in low or "disconnected" in low:
+                _quit_browser_locked()
 
-            if "invalid" in detail.lower() or "registered nahi" in detail.lower():
+            if "invalid" in low or "registered nahi" in low:
                 status = "Invalid Number"
-            elif "logged in" in detail.lower():
+            elif "logged in" in low:
                 status = "Not Logged In"
             else:
                 status = "Failed"
 
     dur = round(time.time() - start, 2)
-
-    with lock:
-        report_logs.insert(0, {
-            "phone": norm,
-            "status": status,
-            "detail": detail,
-            "token": token,
-            "duration_seconds": dur,
-            "timestamp": time.strftime("%H:%M:%S"),
-        })
-        if len(report_logs) > 100:
-            report_logs.pop()
-
+    _record_log(disp_phone, status, detail, token, dur)
     return dur, status, detail
 
 
@@ -334,16 +388,14 @@ def is_success_status(s):
 # ----------------- LOOKUP NUMBER DATA -----------------
 def lookup_number(phone):
     global last_error, logged_in_cache
-    from selenium.webdriver.common.by import By
-    from selenium.webdriver.common.keys import Keys
 
     start = time.time()
-    norm = normalize_phone(phone)
-    if not norm:
+    disp_phone, wa_digits = normalize_phone(phone)
+    if not wa_digits:
         return {"error": "Phone format galat hai", "duration": 0}
 
     result = {
-        "phone": norm,
+        "phone": disp_phone,
         "name": "",
         "about": "",
         "profile_pic": "",
@@ -358,18 +410,17 @@ def lookup_number(phone):
             driver = get_browser()
 
             if not is_whatsapp_logged_in(driver):
-                logged_in_cache = False
+                with lock:
+                    logged_in_cache = False
                 save_qr_screenshot(driver)
                 return {"error": "WhatsApp logged in nahi hai. /qr par scan karo"}
 
-            logged_in_cache = True
+            with lock:
+                logged_in_cache = True
 
-            driver.get(
-                "https://web.whatsapp.com/send"
-                f"?phone={urllib.parse.quote(norm)}"
-            )
+            driver.get(f"https://web.whatsapp.com/send?phone={wa_digits}")
 
-            deadline = time.time() + 25
+            deadline = time.time() + 30
             loaded = False
             invalid = False
             while time.time() < deadline:
@@ -400,7 +451,6 @@ def lookup_number(phone):
 
             result["valid"] = True
 
-            # Header: naam + profile pic
             try:
                 header = driver.find_element(By.CSS_SELECTOR, "#main header")
                 for el in header.find_elements(By.CSS_SELECTOR, 'span[dir="auto"]'):
@@ -414,27 +464,6 @@ def lookup_number(phone):
             except Exception:
                 pass
 
-            # About / Last seen (best effort — contact info panel)
-            try:
-                header_el = driver.find_element(By.CSS_SELECTOR, "#main header")
-                header_el.click()
-                time.sleep(2)
-                texts = []
-                for el in driver.find_elements(By.XPATH, '//section//span[@dir="auto"]'):
-                    t = (el.text or "").strip()
-                    if t and t != result["name"] and len(t) < 200 and t not in texts:
-                        texts.append(t)
-                if texts:
-                    result["about"] = texts[0]
-                try:
-                    driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
-                except Exception:
-                    pass
-                time.sleep(1)
-            except Exception:
-                pass
-
-            # Recent visible messages
             try:
                 msg_nodes = driver.find_elements(By.CSS_SELECTOR, "div[data-id]")
                 parsed = []
@@ -443,12 +472,8 @@ def lookup_number(phone):
                     direction = "out" if "message-out" in cls else ("in" if "message-in" in cls else "")
                     if not direction:
                         continue
-                    text = ""
-                    try:
-                        spans = node.find_elements(By.CSS_SELECTOR, "span.selectable-text")
-                        text = " ".join((s.text or "").strip() for s in spans).strip()
-                    except Exception:
-                        pass
+                    spans = node.find_elements(By.CSS_SELECTOR, "span.selectable-text")
+                    text = " ".join((s.text or "").strip() for s in spans).strip()
                     if not text:
                         continue
                     meta = ""
@@ -469,7 +494,8 @@ def lookup_number(phone):
             save_proof_screenshot(driver)
 
         except Exception as e:
-            last_error = str(e)[:300]
+            with lock:
+                last_error = str(e)[:300]
             result["note"] = f"Error: {str(e)[:150]}"
 
     result["duration"] = round(time.time() - start, 2)
@@ -478,11 +504,23 @@ def lookup_number(phone):
 
 def continuous_worker(phone, message, interval):
     global is_running
+    consecutive_not_logged_in = 0
     while True:
         with lock:
             if not is_running:
                 break
-        send_one_real(phone, f"{message} | {time.strftime('%H:%M:%S')}")
+
+        _, st, _ = send_one_real(phone, f"{message} | {time.strftime('%H:%M:%S')}")
+
+        if st == "Not Logged In":
+            consecutive_not_logged_in += 1
+            if consecutive_not_logged_in >= 2:
+                with lock:
+                    is_running = False
+                break
+        else:
+            consecutive_not_logged_in = 0
+
         waited = 0
         while waited < interval:
             with lock:
@@ -490,6 +528,7 @@ def continuous_worker(phone, message, interval):
                     break
             time.sleep(1)
             waited += 1
+
         with lock:
             if not is_running:
                 break
@@ -504,10 +543,14 @@ def index():
 @app.route('/qr')
 def qr_page():
     try:
-        driver = get_browser()
-        logged = is_whatsapp_logged_in(driver)
-        if not logged:
-            save_qr_screenshot(driver)
+        with browser_lock:
+            driver = get_browser()
+            logged = is_whatsapp_logged_in(driver)
+            with lock:
+                logged_in_cache = logged
+            if not logged:
+                save_qr_screenshot(driver)
+
         if logged:
             return Response(
                 "<h2 style='font-family:Arial;color:green'>✅ WhatsApp already logged in!</h2>"
@@ -537,7 +580,9 @@ def qr_page():
 def qr_png():
     if not os.path.exists(QR_FILE):
         return Response("QR nahi hai. Pehle /qr kholo.", status=404)
-    return send_from_directory(os.path.dirname(QR_FILE), os.path.basename(QR_FILE))
+    resp = send_from_directory(os.path.dirname(QR_FILE), os.path.basename(QR_FILE))
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.route('/proof.png')
@@ -551,7 +596,7 @@ def proof_png():
 
 @app.route('/lookup', methods=['POST'])
 def lookup():
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     phone = str(data.get('phone', '')).strip()
     if not phone:
         return jsonify({"error": "Number daalo"}), 400
@@ -560,7 +605,7 @@ def lookup():
 
 @app.route('/send_once', methods=['POST'])
 def send_once():
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     phone = str(data.get('phone', '')).strip()
     message = str(data.get('message', 'Report')).strip()
     if not phone:
@@ -579,7 +624,7 @@ def send_once():
 @app.route('/start', methods=['POST'])
 def start():
     global is_running, current_config
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     phone = str(data.get('phone', '')).strip()
     message = str(data.get('message', 'Report')).strip()
     try:
@@ -614,33 +659,31 @@ def stop():
 
 @app.route('/status')
 def status():
-    return jsonify({
-        "running": is_running,
-        "logged_in": logged_in_cache,
-        "headless": HEADLESS,
-        "config": current_config if is_running else None,
-        "last_error": last_error,
-        "proof_time": last_proof_time
-    })
+    with lock:
+        return jsonify({
+            "running": is_running,
+            "logged_in": logged_in_cache,
+            "headless": HEADLESS,
+            "config": dict(current_config) if is_running else None,
+            "last_error": last_error,
+            "proof_time": last_proof_time
+        })
 
 
 @app.route('/live_reports')
 def live_reports():
     with lock:
-        return jsonify(list(report_logs[-30:]))
+        return jsonify(list(report_logs[:30]))
 
 
 @app.route('/reset_browser', methods=['POST'])
 def reset_browser():
-    global _browser, logged_in_cache
+    global logged_in_cache
     with browser_lock:
-        if _browser is not None:
-            try:
-                _browser.quit()
-            except Exception:
-                pass
-            _browser = None
-        logged_in_cache = False
+        _quit_browser_locked()
+        _clear_stale_profile_locks()
+        with lock:
+            logged_in_cache = False
     return jsonify({"success": True})
 
 
