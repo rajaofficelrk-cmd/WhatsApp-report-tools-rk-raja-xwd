@@ -44,6 +44,7 @@ CHROME_CANDIDATES = [
 
 # ----------------- GLOBAL STATE -----------------
 report_logs = []
+live_steps = []
 is_running = False
 current_config = {}
 lock = threading.Lock()
@@ -52,6 +53,21 @@ _browser = None
 last_error = ""
 logged_in_cache = False
 last_proof_time = 0
+active_step = "Idle"
+
+
+def push_step(step_text, target=""):
+    global active_step
+    ts = time.strftime("%H:%M:%S")
+    label = f"{step_text} ({target})" if target else step_text
+    with lock:
+        active_step = label
+        live_steps.insert(0, {
+            "time": ts,
+            "step": label,
+        })
+        if len(live_steps) > 40:
+            live_steps.pop()
 
 
 def find_chrome_binary():
@@ -83,6 +99,7 @@ def _quit_browser_locked():
 
 def _init_browser_locked():
     global _browser
+    push_step("Launching Chrome browser...")
     _clear_stale_profile_locks()
 
     opts = Options()
@@ -111,6 +128,7 @@ def _init_browser_locked():
 
     _browser = webdriver.Chrome(options=opts)
     _browser.set_page_load_timeout(60)
+    push_step("Opening web.whatsapp.com...")
     _browser.get("https://web.whatsapp.com")
 
 
@@ -132,7 +150,6 @@ def get_browser(force_new=False):
 
 
 def check_login_state_now(driver):
-    """Returns True if normal WhatsApp Web is logged in, False if QR screen visible, None if loading."""
     try:
         logged_selectors = [
             "#pane-side",
@@ -146,7 +163,6 @@ def check_login_state_now(driver):
             if driver.find_elements(By.CSS_SELECTOR, sel):
                 return True
 
-        # If a QR canvas is visible, user is not logged in yet
         if driver.find_elements(By.CSS_SELECTOR, "canvas"):
             return False
 
@@ -155,27 +171,31 @@ def check_login_state_now(driver):
         return None
 
 
-def wait_for_login_state(driver, timeout=25):
+def wait_for_login_state(driver, timeout=18):
+    push_step("Checking WhatsApp Web login session...")
     deadline = time.time() + timeout
-    saw_qr = False
     while time.time() < deadline:
         st = check_login_state_now(driver)
         if st is True:
             return True
         if st is False:
-            saw_qr = True
+            # Give a brief moment in case chat list is still hydrating
+            time.sleep(0.5)
         time.sleep(0.5)
-    return False if saw_qr else False
+    return check_login_state_now(driver) is True
 
 
-def ensure_logged_in(driver, timeout=25):
+def ensure_logged_in(driver, timeout=18):
     global logged_in_cache
     logged = wait_for_login_state(driver, timeout=timeout)
     with lock:
         logged_in_cache = logged
     if not logged:
+        push_step("Login not active — saving QR & proof screenshot")
         save_qr_screenshot(driver)
         save_proof_screenshot(driver)
+    else:
+        push_step("WhatsApp Web session active")
     return logged
 
 
@@ -282,18 +302,21 @@ def send_one_real(phone, message):
     disp_phone, wa_digits = normalize_phone(phone)
     if not wa_digits:
         dur = round(time.time() - start, 2)
-        _record_log(str(phone).strip() or "Unknown", "Invalid Number", "Phone format galat hai (10 digits ya country code daalo)", token, dur)
+        push_step("Invalid phone format", str(phone))
+        _record_log(str(phone).strip() or "Unknown", "Invalid Number", "Phone format galat hai", token, dur)
         return dur, "Invalid Number", "Phone format galat hai"
 
     full_msg = f"{message} [ID:{token}]"
+    push_step("Preparing report send", f"{disp_phone} | ID:{token}")
 
     with browser_lock:
         try:
             driver = get_browser()
 
-            if not ensure_logged_in(driver, timeout=25):
+            if not ensure_logged_in(driver, timeout=18):
                 raise RuntimeError("WhatsApp logged in nahi hai. /qr par QR scan karo.")
 
+            push_step("Opening chat for report", disp_phone)
             url = (
                 "https://web.whatsapp.com/send"
                 f"?phone={wa_digits}"
@@ -301,9 +324,10 @@ def send_one_real(phone, message):
             )
             driver.get(url)
 
+            push_step("Waiting for chat compose box", disp_phone)
             msgbox = None
             invalid_found = False
-            deadline = time.time() + 35
+            deadline = time.time() + 25
 
             while time.time() < deadline:
                 try:
@@ -331,6 +355,7 @@ def send_one_real(phone, message):
                 save_proof_screenshot(driver)
                 raise RuntimeError("Message box load nahi hua (timeout)")
 
+            push_step("Typing & sending report", f"{disp_phone} | ID:{token}")
             try:
                 driver.execute_script("arguments[0].focus();", msgbox)
                 msgbox.click()
@@ -343,17 +368,18 @@ def send_one_real(phone, message):
                 msgbox.send_keys(Keys.CONTROL + "a")
                 msgbox.send_keys(Keys.BACKSPACE)
                 msgbox.send_keys(full_msg)
-                time.sleep(0.8)
+                time.sleep(0.7)
 
             if not _click_send_button(driver, msgbox):
                 raise RuntimeError("Send button click nahi ho paya")
 
+            push_step("Verifying sent message bubble", f"ID:{token}")
             bubble_xpath = f'//div[contains(@class,"message-out")][.//*[contains(text(), "{token}")]]'
-            WebDriverWait(driver, 20).until(
+            WebDriverWait(driver, 18).until(
                 EC.presence_of_element_located((By.XPATH, bubble_xpath))
             )
 
-            time.sleep(2)
+            time.sleep(1.5)
 
             tick_status = "Sent ✓"
             try:
@@ -370,8 +396,9 @@ def send_one_real(phone, message):
                 pass
 
             status = tick_status
-            detail = f"Sent to {disp_phone} (ID:{token})"
+            detail = f"Report laga on {disp_phone} (ID:{token})"
             save_proof_screenshot(driver)
+            push_step(f"Report status: {status}", disp_phone)
 
         except Exception as e:
             detail = str(e)[:200]
@@ -389,6 +416,8 @@ def send_one_real(phone, message):
                 status = "Not Logged In"
             else:
                 status = "Failed"
+
+            push_step(f"Send failed: {status}", disp_phone)
 
     dur = round(time.time() - start, 2)
     _record_log(disp_phone, status, detail, token, dur)
@@ -408,6 +437,8 @@ def lookup_number(phone):
     if not wa_digits:
         return {"error": "Phone format galat hai", "duration": 0}
 
+    push_step("Looking up contact/business data", disp_phone)
+
     result = {
         "phone": disp_phone,
         "name": "",
@@ -424,12 +455,13 @@ def lookup_number(phone):
         try:
             driver = get_browser()
 
-            if not ensure_logged_in(driver, timeout=25):
+            if not ensure_logged_in(driver, timeout=18):
                 return {"error": "WhatsApp logged in nahi hai. /qr par scan karo"}
 
+            push_step("Opening chat profile", disp_phone)
             driver.get(f"https://web.whatsapp.com/send?phone={wa_digits}")
 
-            deadline = time.time() + 30
+            deadline = time.time() + 25
             loaded = False
             invalid = False
             while time.time() < deadline:
@@ -452,17 +484,20 @@ def lookup_number(phone):
                 result["note"] = "Number WhatsApp par registered nahi hai"
                 result["duration"] = round(time.time() - start, 2)
                 save_proof_screenshot(driver)
+                push_step("Number not registered on WhatsApp", disp_phone)
                 return result
 
             if not loaded:
                 result["note"] = "Chat load nahi hua (timeout)"
                 result["duration"] = round(time.time() - start, 2)
                 save_proof_screenshot(driver)
+                push_step("Chat lookup timed out", disp_phone)
                 return result
 
             result["valid"] = True
-            time.sleep(1.5)
+            time.sleep(1.2)
 
+            push_step("Extracting contact & business details", disp_phone)
             try:
                 header = driver.find_element(By.CSS_SELECTOR, "#main header")
                 candidates = []
@@ -485,7 +520,7 @@ def lookup_number(phone):
             try:
                 header_el = driver.find_element(By.CSS_SELECTOR, "#main header")
                 header_el.click()
-                time.sleep(2.2)
+                time.sleep(2.0)
 
                 if not result["profile_pic"]:
                     drawer_imgs = driver.find_elements(By.CSS_SELECTOR, 'section img, div[role="region"] img')
@@ -514,13 +549,13 @@ def lookup_number(phone):
 
                 if collected:
                     result["about"] = collected[0]
-                    result["business_info"] = collected[:10]
+                    result["business_info"] = collected[:12]
 
                 try:
                     driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
                 except Exception:
                     pass
-                time.sleep(0.8)
+                time.sleep(0.6)
             except Exception:
                 pass
 
@@ -552,11 +587,13 @@ def lookup_number(phone):
                 pass
 
             save_proof_screenshot(driver)
+            push_step("Lookup complete", result["name"] or disp_phone)
 
         except Exception as e:
             with lock:
                 last_error = str(e)[:300]
             result["note"] = f"Error: {str(e)[:150]}"
+            push_step("Lookup error", disp_phone)
 
     result["duration"] = round(time.time() - start, 2)
     return result
@@ -577,6 +614,7 @@ def continuous_worker(phone, message, interval):
             if consecutive_not_logged_in >= 2:
                 with lock:
                     is_running = False
+                push_step("Stopped continuous run (not logged in)")
                 break
         else:
             consecutive_not_logged_in = 0
@@ -605,7 +643,7 @@ def qr_page():
     try:
         with browser_lock:
             driver = get_browser()
-            logged = ensure_logged_in(driver, timeout=20)
+            logged = ensure_logged_in(driver, timeout=18)
 
         if logged:
             return Response(
@@ -697,6 +735,7 @@ def start():
         is_running = True
         current_config = {"phone": phone, "message": message, "interval": interval}
 
+    push_step("Continuous report mode started", phone)
     threading.Thread(
         target=continuous_worker,
         args=(phone, message, interval),
@@ -710,6 +749,7 @@ def stop():
     global is_running
     with lock:
         is_running = False
+    push_step("Continuous report mode stopped")
     return jsonify({"success": True})
 
 
@@ -720,6 +760,8 @@ def status():
             "running": is_running,
             "logged_in": logged_in_cache,
             "headless": HEADLESS,
+            "active_step": active_step,
+            "steps": list(live_steps[:15]),
             "profile_dir": USER_DATA_DIR,
             "config": dict(current_config) if is_running else None,
             "last_error": last_error,
@@ -741,6 +783,7 @@ def reset_browser():
         _clear_stale_profile_locks()
         with lock:
             logged_in_cache = False
+    push_step("Browser reset — scan /qr again")
     return jsonify({"success": True})
 
 
