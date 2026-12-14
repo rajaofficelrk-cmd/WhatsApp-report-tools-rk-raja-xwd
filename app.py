@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import uuid
 import threading
@@ -30,6 +31,7 @@ os.makedirs(USER_DATA_DIR, exist_ok=True)
 
 PROOF_FILE = os.path.join(os.getcwd(), "proof_last.png")
 QR_FILE = os.path.join(os.getcwd(), "qr.png")
+PAIR_PROOF_FILE = os.path.join(os.getcwd(), "pair_proof.png")
 
 CHROME_CANDIDATES = [
     os.environ.get("CHROME_BIN", ""),
@@ -99,7 +101,7 @@ def _quit_browser_locked():
 
 def _init_browser_locked():
     global _browser
-    push_step("Launching Chrome browser...")
+    push_step("Chrome browser launch ho raha hai...")
     _clear_stale_profile_locks()
 
     opts = Options()
@@ -128,7 +130,7 @@ def _init_browser_locked():
 
     _browser = webdriver.Chrome(options=opts)
     _browser.set_page_load_timeout(60)
-    push_step("Opening web.whatsapp.com...")
+    push_step("web.whatsapp.com open ho raha hai...")
     _browser.get("https://web.whatsapp.com")
 
 
@@ -151,19 +153,34 @@ def get_browser(force_new=False):
 
 def check_login_state_now(driver):
     try:
-        logged_selectors = [
-            "#pane-side",
-            "#side",
-            "#main",
-            'div[aria-label="Chat list"]',
-            'div[data-testid="chat-list"]',
-            'div[contenteditable="true"][role="textbox"]',
+        logged_xpaths = [
+            '//*[@id="pane-side"]',
+            '//*[@id="side"]',
+            '//*[@id="main"]',
+            '//footer//div[@contenteditable="true"]',
+            '//div[@contenteditable="true"][@data-tab]',
+            '//div[@role="grid"]',
+            '//span[@data-icon="chat"]',
+            '//span[@data-icon="new-chat-outline"]',
         ]
-        for sel in logged_selectors:
-            if driver.find_elements(By.CSS_SELECTOR, sel):
+        for xp in logged_xpaths:
+            if driver.find_elements(By.XPATH, xp):
                 return True
 
         if driver.find_elements(By.CSS_SELECTOR, "canvas"):
+            return False
+
+        body_txt = ""
+        try:
+            body_txt = (driver.find_element(By.TAG_NAME, "body").text or "").lower()
+        except Exception:
+            pass
+
+        if (
+            "scan the qr code" in body_txt
+            or "log in with phone number" in body_txt
+            or "use whatsapp on your computer" in body_txt
+        ):
             return False
 
         return None
@@ -171,31 +188,28 @@ def check_login_state_now(driver):
         return None
 
 
-def wait_for_login_state(driver, timeout=18):
-    push_step("Checking WhatsApp Web login session...")
+def wait_for_login_state(driver, timeout=20):
+    push_step("WhatsApp login session check ho raha hai...")
     deadline = time.time() + timeout
     while time.time() < deadline:
         st = check_login_state_now(driver)
         if st is True:
             return True
-        if st is False:
-            # Give a brief moment in case chat list is still hydrating
-            time.sleep(0.5)
         time.sleep(0.5)
     return check_login_state_now(driver) is True
 
 
-def ensure_logged_in(driver, timeout=18):
+def ensure_logged_in(driver, timeout=20):
     global logged_in_cache
     logged = wait_for_login_state(driver, timeout=timeout)
     with lock:
         logged_in_cache = logged
     if not logged:
-        push_step("Login not active — saving QR & proof screenshot")
+        push_step("Login nahi mila — /pair ya /qr se apna number link karo")
         save_qr_screenshot(driver)
         save_proof_screenshot(driver)
     else:
-        push_step("WhatsApp Web session active")
+        push_step("WhatsApp session active hai")
     return logged
 
 
@@ -290,6 +304,129 @@ def _record_log(phone_disp, status, detail, token, dur):
             report_logs.pop()
 
 
+# ----------------- PAIR CODE -----------------
+def extract_pair_code_from_page(driver):
+    candidates = driver.find_elements(
+        By.XPATH,
+        '//*[@data-link-code] | //div[contains(@aria-label, "code")]//span | //span[string-length(normalize-space(text()))=1]'
+    )
+    joined_chars = ""
+    for el in candidates:
+        txt = (el.get_attribute("data-link-code") or el.text or "").strip()
+        if re.fullmatch(r"[A-Z0-9]{8}|[A-Z0-9]{4}-[A-Z0-9]{4}", txt):
+            return txt
+        if re.fullmatch(r"[A-Z0-9]", txt):
+            joined_chars += txt
+
+    if len(joined_chars) >= 8:
+        code8 = joined_chars[:8]
+        return f"{code8[:4]}-{code8[4:8]}"
+
+    try:
+        body_text = driver.find_element(By.TAG_NAME, "body").text or ""
+        m = re.search(r"\b([A-Z0-9]{4}[-\s]?[A-Z0-9]{4})\b", body_text)
+        if m:
+            raw_code = m.group(1).replace(" ", "")
+            if len(raw_code) == 8 and "-" not in raw_code:
+                return f"{raw_code[:4]}-{raw_code[4:]}"
+            return raw_code
+    except Exception:
+        pass
+    return None
+
+
+def request_pair_code(phone_raw):
+    global logged_in_cache
+    disp_phone, digits = normalize_phone(phone_raw)
+    if not digits:
+        return {"error": "Sahi number daalo (jaise +919876543210)"}
+
+    with browser_lock:
+        push_step("Pair code generate ho raha hai", disp_phone)
+        driver = get_driver() if "get_driver" in globals() else get_browser()
+
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            if check_login_state_now(driver) is True:
+                with lock:
+                    logged_in_cache = True
+                driver.save_screenshot(PAIR_PROOF_FILE)
+                return {"logged_in": True, "proof_url": "/pair_proof.png"}
+            if driver.find_elements(By.CSS_SELECTOR, "canvas") or driver.find_elements(By.TAG_NAME, "input"):
+                break
+            time.sleep(0.5)
+
+        link_triggers = driver.find_elements(
+            By.XPATH,
+            '//*[contains(translate(text(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "link with phone number")]'
+        )
+        for trig in link_triggers:
+            try:
+                trig.click()
+                time.sleep(1.5)
+                break
+            except Exception:
+                pass
+
+        inputs = driver.find_elements(By.CSS_SELECTOR, 'input[type="tel"], input[type="text"], input')
+        target_input = None
+        for inp in inputs:
+            try:
+                if inp.is_displayed():
+                    target_input = inp
+                    break
+            except Exception:
+                pass
+
+        if target_input:
+            try:
+                target_input.click()
+                target_input.send_keys(Keys.CONTROL + "a")
+                target_input.send_keys(Keys.BACKSPACE)
+                target_input.send_keys(digits[2:] if digits.startswith("91") else digits)
+                time.sleep(0.8)
+            except Exception:
+                pass
+
+        next_btns = driver.find_elements(
+            By.XPATH,
+            '//button[contains(translate(text(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "next")] | //div[@role="button"][contains(., "Next")]'
+        )
+        for btn in next_btns:
+            try:
+                if btn.is_displayed():
+                    btn.click()
+                    break
+            except Exception:
+                pass
+
+        code_deadline = time.time() + 15
+        found_code = None
+        while time.time() < code_deadline:
+            found_code = extract_pair_code_from_page(driver)
+            if found_code:
+                break
+            time.sleep(0.5)
+
+        driver.save_screenshot(PAIR_PROOF_FILE)
+
+        if found_code:
+            push_step(f"Pair code mila: {found_code}", disp_phone)
+            return {
+                "logged_in": False,
+                "code": found_code,
+                "phone": disp_phone,
+                "proof_url": "/pair_proof.png"
+            }
+
+        push_step("Pair code nahi mila — pair_proof.png dekho", disp_phone)
+        return {
+            "logged_in": False,
+            "error": "Pair code screen par nahi dikha. Neeche preview dekho.",
+            "proof_url": "/pair_proof.png"
+        }
+
+
 # ----------------- REAL SEND -----------------
 def send_one_real(phone, message):
     global last_error
@@ -302,21 +439,21 @@ def send_one_real(phone, message):
     disp_phone, wa_digits = normalize_phone(phone)
     if not wa_digits:
         dur = round(time.time() - start, 2)
-        push_step("Invalid phone format", str(phone))
+        push_step("Invalid number format", str(phone))
         _record_log(str(phone).strip() or "Unknown", "Invalid Number", "Phone format galat hai", token, dur)
         return dur, "Invalid Number", "Phone format galat hai"
 
     full_msg = f"{message} [ID:{token}]"
-    push_step("Preparing report send", f"{disp_phone} | ID:{token}")
+    push_step("Target number par report bheja ja raha hai", f"{disp_phone} | ID:{token}")
 
     with browser_lock:
         try:
             driver = get_browser()
 
-            if not ensure_logged_in(driver, timeout=18):
-                raise RuntimeError("WhatsApp logged in nahi hai. /qr par QR scan karo.")
+            if not ensure_logged_in(driver, timeout=20):
+                raise RuntimeError("Apna WhatsApp pehle /pair ya /qr se link karo.")
 
-            push_step("Opening chat for report", disp_phone)
+            push_step("Target chat open ho raha hai", disp_phone)
             url = (
                 "https://web.whatsapp.com/send"
                 f"?phone={wa_digits}"
@@ -324,7 +461,7 @@ def send_one_real(phone, message):
             )
             driver.get(url)
 
-            push_step("Waiting for chat compose box", disp_phone)
+            push_step("Message box ka wait ho raha hai", disp_phone)
             msgbox = None
             invalid_found = False
             deadline = time.time() + 25
@@ -355,7 +492,7 @@ def send_one_real(phone, message):
                 save_proof_screenshot(driver)
                 raise RuntimeError("Message box load nahi hua (timeout)")
 
-            push_step("Typing & sending report", f"{disp_phone} | ID:{token}")
+            push_step("Report type & send ho raha hai", f"{disp_phone} | ID:{token}")
             try:
                 driver.execute_script("arguments[0].focus();", msgbox)
                 msgbox.click()
@@ -373,7 +510,7 @@ def send_one_real(phone, message):
             if not _click_send_button(driver, msgbox):
                 raise RuntimeError("Send button click nahi ho paya")
 
-            push_step("Verifying sent message bubble", f"ID:{token}")
+            push_step("Sent message verify ho raha hai", f"ID:{token}")
             bubble_xpath = f'//div[contains(@class,"message-out")][.//*[contains(text(), "{token}")]]'
             WebDriverWait(driver, 18).until(
                 EC.presence_of_element_located((By.XPATH, bubble_xpath))
@@ -398,7 +535,7 @@ def send_one_real(phone, message):
             status = tick_status
             detail = f"Report laga on {disp_phone} (ID:{token})"
             save_proof_screenshot(driver)
-            push_step(f"Report status: {status}", disp_phone)
+            push_step(f"Live report status: {status}", disp_phone)
 
         except Exception as e:
             detail = str(e)[:200]
@@ -412,12 +549,12 @@ def send_one_real(phone, message):
 
             if "invalid" in low or "registered nahi" in low:
                 status = "Invalid Number"
-            elif "logged in" in low:
+            elif "link karo" in low or "logged in" in low:
                 status = "Not Logged In"
             else:
                 status = "Failed"
 
-            push_step(f"Send failed: {status}", disp_phone)
+            push_step(f"Failed: {status}", disp_phone)
 
     dur = round(time.time() - start, 2)
     _record_log(disp_phone, status, detail, token, dur)
@@ -437,7 +574,7 @@ def lookup_number(phone):
     if not wa_digits:
         return {"error": "Phone format galat hai", "duration": 0}
 
-    push_step("Looking up contact/business data", disp_phone)
+    push_step("Contact & business data fetch ho raha hai", disp_phone)
 
     result = {
         "phone": disp_phone,
@@ -455,10 +592,10 @@ def lookup_number(phone):
         try:
             driver = get_browser()
 
-            if not ensure_logged_in(driver, timeout=18):
-                return {"error": "WhatsApp logged in nahi hai. /qr par scan karo"}
+            if not ensure_logged_in(driver, timeout=20):
+                return {"error": "Apna WhatsApp pehle /pair ya /qr se link karo."}
 
-            push_step("Opening chat profile", disp_phone)
+            push_step("Target chat open ho raha hai", disp_phone)
             driver.get(f"https://web.whatsapp.com/send?phone={wa_digits}")
 
             deadline = time.time() + 25
@@ -484,20 +621,17 @@ def lookup_number(phone):
                 result["note"] = "Number WhatsApp par registered nahi hai"
                 result["duration"] = round(time.time() - start, 2)
                 save_proof_screenshot(driver)
-                push_step("Number not registered on WhatsApp", disp_phone)
                 return result
 
             if not loaded:
                 result["note"] = "Chat load nahi hua (timeout)"
                 result["duration"] = round(time.time() - start, 2)
                 save_proof_screenshot(driver)
-                push_step("Chat lookup timed out", disp_phone)
                 return result
 
             result["valid"] = True
             time.sleep(1.2)
 
-            push_step("Extracting contact & business details", disp_phone)
             try:
                 header = driver.find_element(By.CSS_SELECTOR, "#main header")
                 candidates = []
@@ -587,13 +721,12 @@ def lookup_number(phone):
                 pass
 
             save_proof_screenshot(driver)
-            push_step("Lookup complete", result["name"] or disp_phone)
+            push_step("Data fetch complete", result["name"] or disp_phone)
 
         except Exception as e:
             with lock:
                 last_error = str(e)[:300]
             result["note"] = f"Error: {str(e)[:150]}"
-            push_step("Lookup error", disp_phone)
 
     result["duration"] = round(time.time() - start, 2)
     return result
@@ -614,7 +747,7 @@ def continuous_worker(phone, message, interval):
             if consecutive_not_logged_in >= 2:
                 with lock:
                     is_running = False
-                push_step("Stopped continuous run (not logged in)")
+                push_step("Continuous loop ruk gaya (account link nahi hai)")
                 break
         else:
             consecutive_not_logged_in = 0
@@ -638,6 +771,26 @@ def index():
     return send_from_directory('.', 'index.html')
 
 
+@app.route('/pair')
+def pair_page():
+    return send_from_directory('.', 'pair.html')
+
+
+@app.route('/pair_code', methods=['POST'])
+def pair_code_api():
+    data = request.get_json(silent=True) or {}
+    return jsonify(request_pair_code(data.get("phone", "")))
+
+
+@app.route('/pair_proof.png')
+def pair_proof_png():
+    if not os.path.exists(PAIR_PROOF_FILE):
+        return Response("Pair preview nahi hai", status=404)
+    resp = send_from_directory(os.path.dirname(PAIR_PROOF_FILE), os.path.basename(PAIR_PROOF_FILE))
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 @app.route('/qr')
 def qr_page():
     try:
@@ -654,10 +807,10 @@ def qr_page():
         return Response(
             "<html><body style='font-family:Arial;text-align:center;background:#f0f2f5'>"
             "<h2>📱 WhatsApp QR Scan karo</h2>"
-            "<p>Phone → WhatsApp → Linked Devices → Link a Device</p>"
+            "<p>Apne phone ke WhatsApp → Linked Devices → Link a Device</p>"
             "<img src='/qr.png?t=" + str(int(time.time())) + "' "
             "style='width:300px;height:300px;border:5px solid #25D366;border-radius:10px'/>"
-            "<p style='color:#666'>QR 20-30 sec mein expire hota hai. Refresh karo.</p>"
+            "<p style='color:#666'>QR expire hone par refresh karo.</p>"
             "<button onclick='location.reload()' style='padding:10px 20px;background:#25D366;"
             "color:white;border:none;border-radius:5px;font-size:16px;cursor:pointer'>"
             "🔄 Refresh QR</button><br><br><a href='/'>Dashboard</a></body></html>",
@@ -735,7 +888,7 @@ def start():
         is_running = True
         current_config = {"phone": phone, "message": message, "interval": interval}
 
-    push_step("Continuous report mode started", phone)
+    push_step("Continuous report start ho gaya", phone)
     threading.Thread(
         target=continuous_worker,
         args=(phone, message, interval),
@@ -749,7 +902,7 @@ def stop():
     global is_running
     with lock:
         is_running = False
-    push_step("Continuous report mode stopped")
+    push_step("Continuous report band kar diya gaya")
     return jsonify({"success": True})
 
 
@@ -783,7 +936,7 @@ def reset_browser():
         _clear_stale_profile_locks()
         with lock:
             logged_in_cache = False
-    push_step("Browser reset — scan /qr again")
+    push_step("Browser reset — /pair ya /qr se dobara link karo")
     return jsonify({"success": True})
 
 
