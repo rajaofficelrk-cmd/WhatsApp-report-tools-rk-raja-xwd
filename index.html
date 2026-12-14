@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>WhatsApp Report rk raja xwd</title>
+<title>WhatsApp Report + Number Data</title>
 <style>
   body { font-family: Arial, sans-serif; max-width: 950px; margin: 20px auto;
          padding: 10px; background: #f0f2f5; color: #222; }
@@ -187,9 +187,14 @@ function renderLookup(d) {
     box.innerHTML = `<p style="color:#dc3545"><b>❌ ${esc(d.error)}</b></p>`;
     return;
   }
-  const pic = (d.profile_pic && d.profile_pic.startsWith('http'))
+  const hasPic = d.profile_pic && (d.profile_pic.startsWith('http') || d.profile_pic.startsWith('data:image'));
+  const pic = hasPic
     ? `<img src="${esc(d.profile_pic)}" onerror="this.style.display='none'"/>`
     : `<img src="" alt="No Pic" style="display:none"/>`;
+
+  const bizItems = (d.business_info || []).map(item =>
+    `<li>${esc(item)}</li>`
+  ).join('');
 
   const msgs = (d.messages || []).map(m => `
     <div class="msg ${esc(m.direction)}">
@@ -208,7 +213,8 @@ function renderLookup(d) {
         </div>
       </div>
     </div>
-    ${d.about ? `<p style="margin-top:10px"><b>About / Status:</b> ${esc(d.about)}</p>` : ''}
+    ${d.about ? `<p style="margin-top:10px"><b>About / Info:</b> ${esc(d.about)}</p>` : ''}
+    ${bizItems ? `<div style="margin-top:8px"><b>Profile / Business Details:</b><ul style="margin:6px 0 0 18px;font-size:13px">${bizItems}</ul></div>` : ''}
     ${d.note && d.valid ? `<p style="color:#dc3545">${esc(d.note)}</p>` : ''}
     <p style="font-size:12px;color:#888">Time: ${esc(d.duration)} sec</p>
     <h4 style="margin-bottom:5px">Recent Messages (${(d.messages || []).length})</h4>
