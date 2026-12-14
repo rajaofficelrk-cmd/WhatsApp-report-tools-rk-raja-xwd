@@ -20,7 +20,6 @@ PORT = int(os.environ.get("PORT", 5000))
 IS_RENDER = os.environ.get("RENDER", "") != ""
 HEADLESS = os.environ.get("HEADLESS", "true" if IS_RENDER else "false").lower() == "true"
 
-# Tip: If you attach a Render Disk at /var/data, set WA_PROFILE_DIR=/var/data/wa_profile
 DEFAULT_PROFILE_DIR = (
     "/opt/render/project/src/wa_profile"
     if os.path.isdir("/opt/render/project/src")
@@ -133,29 +132,40 @@ def get_browser(force_new=False):
 
 
 def check_login_state_now(driver):
-    """Returns True if logged in, False if QR screen visible, None if still loading."""
+    """Returns True if normal WhatsApp Web is logged in, False if QR screen visible, None if loading."""
     try:
-        if driver.find_elements(By.ID, "side") or driver.find_elements(By.CSS_SELECTOR, 'div[aria-label="Chat list"]'):
-            return True
+        logged_selectors = [
+            "#pane-side",
+            "#side",
+            "#main",
+            'div[aria-label="Chat list"]',
+            'div[data-testid="chat-list"]',
+            'div[contenteditable="true"][role="textbox"]',
+        ]
+        for sel in logged_selectors:
+            if driver.find_elements(By.CSS_SELECTOR, sel):
+                return True
+
+        # If a QR canvas is visible, user is not logged in yet
         if driver.find_elements(By.CSS_SELECTOR, "canvas"):
             return False
+
         return None
     except Exception:
         return None
 
 
 def wait_for_login_state(driver, timeout=25):
-    """Waits for WhatsApp Web to finish initial sync and return True (logged in) or False (QR/logged out)."""
     deadline = time.time() + timeout
-    last_state = None
+    saw_qr = False
     while time.time() < deadline:
         st = check_login_state_now(driver)
         if st is True:
             return True
         if st is False:
-            last_state = False
-        time.sleep(0.6)
-    return bool(last_state)
+            saw_qr = True
+        time.sleep(0.5)
+    return False if saw_qr else False
 
 
 def ensure_logged_in(driver, timeout=25):
@@ -453,7 +463,6 @@ def lookup_number(phone):
             result["valid"] = True
             time.sleep(1.5)
 
-            # 1. Header Name + Avatar
             try:
                 header = driver.find_element(By.CSS_SELECTOR, "#main header")
                 candidates = []
@@ -473,13 +482,11 @@ def lookup_number(phone):
             except Exception:
                 pass
 
-            # 2. Open Contact / Business Info Drawer for About, Category, Address, Hours
             try:
                 header_el = driver.find_element(By.CSS_SELECTOR, "#main header")
                 header_el.click()
                 time.sleep(2.2)
 
-                # Grab profile image from drawer if header didn't have one
                 if not result["profile_pic"]:
                     drawer_imgs = driver.find_elements(By.CSS_SELECTOR, 'section img, div[role="region"] img')
                     for img in drawer_imgs:
@@ -517,7 +524,6 @@ def lookup_number(phone):
             except Exception:
                 pass
 
-            # 3. Recent visible messages
             try:
                 msg_nodes = driver.find_elements(By.CSS_SELECTOR, "div[data-id]")
                 parsed = []
