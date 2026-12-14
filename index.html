@@ -41,6 +41,15 @@
                margin-top: 8px; font-size: 12px; }
   .step-item { padding: 3px 0; border-bottom: 1px dashed #eee; }
   .step-item:last-child { border-bottom: none; }
+  .stats-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px;
+               margin-bottom: 14px; }
+  .stat-card { background: #f8f9fa; border: 1px solid #e5e7eb; border-radius: 8px;
+               padding: 10px; text-align: center; }
+  .stat-val { font-size: 20px; font-weight: bold; color: #075E54; }
+  .stat-lbl { font-size: 11px; color: #666; margin-top: 2px; }
+  .card-head { display: flex; justify-content: space-between; align-items: center;
+               margin-bottom: 10px; }
+  .card-head h3 { margin: 0; }
   .err-box { background: #fdecea; color: #842029; border-left: 4px solid #dc3545;
              padding: 10px 12px; border-radius: 6px; font-size: 12px;
              white-space: pre-wrap; margin-top: 10px; display: none; }
@@ -75,7 +84,7 @@
     <input id="message" value="Daily Report OK">
 
     <label>Interval (seconds)</label>
-    <input id="interval" type="number" value="30" min="10">
+    <input id="interval" type="number" value="30" min="5">
 
     <div>
       <button class="teal" onclick="openPair()">🔢 Pair Code</button>
@@ -105,6 +114,41 @@
   </div>
 
   <div class="card">
+    <div class="card-head">
+      <h3>📊 Live Reports</h3>
+      <button class="gray" style="margin:0;padding:6px 12px;font-size:12px;" onclick="clearView()">🧹 Clear View</button>
+    </div>
+
+    <div class="stats-row">
+      <div class="stat-card">
+        <div id="cnt-total" class="stat-val">0</div>
+        <div class="stat-lbl">Total Reports</div>
+      </div>
+      <div class="stat-card">
+        <div id="cnt-sent" class="stat-val" style="color:#198754;">0</div>
+        <div class="stat-lbl">Sent / Delivered</div>
+      </div>
+      <div class="stat-card">
+        <div id="cnt-fail" class="stat-val" style="color:#dc3545;">0</div>
+        <div class="stat-lbl">Failed / Not Linked</div>
+      </div>
+      <div class="stat-card">
+        <div id="cnt-last" class="stat-val" style="color:#0d6efd;font-size:14px;padding-top:4px;">-</div>
+        <div class="stat-lbl">Latest Status</div>
+      </div>
+    </div>
+
+    <table>
+      <thead>
+        <tr><th>Recipient</th><th>Time</th><th>Real Status</th><th>Detail / Token</th><th>Timestamp</th></tr>
+      </thead>
+      <tbody id="report-body">
+        <tr><td colspan="5" style="text-align:center;color:#888">Abhi koi report nahi...</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
     <h3>👤 Target Number Profile & Business Data</h3>
     <div id="lookup-result" style="color:#888;font-size:14px">
       Number daal kar "🔍 Profile & Business Data" dabao...
@@ -115,18 +159,6 @@
     <h3>✅ Last Real Proof Screenshot</h3>
     <p id="proof-placeholder" style="color:#666;font-size:13px">Send ya Lookup ke baad proof screenshot yahan dikhegi.</p>
     <img id="proof-img" src="" alt="Proof screenshot" />
-  </div>
-
-  <div class="card">
-    <h3>📊 Live Reports</h3>
-    <table>
-      <thead>
-        <tr><th>Recipient</th><th>Time</th><th>Real Status</th><th>Detail / Token</th><th>Timestamp</th></tr>
-      </thead>
-      <tbody id="report-body">
-        <tr><td colspan="5" style="text-align:center;color:#888">Abhi koi report nahi...</td></tr>
-      </tbody>
-    </table>
   </div>
 
 <script>
@@ -166,6 +198,33 @@ function badgeClass(s) {
   if (s.startsWith('Sent') || s.startsWith('Delivered')) return 'badge ok';
   if (s.startsWith('Pending')) return 'badge pend';
   return 'badge fail';
+}
+
+function clearView() {
+  document.getElementById('report-body').innerHTML =
+    '<tr><td colspan="5" style="text-align:center;color:#888">View cleared</td></tr>';
+  document.getElementById('cnt-total').textContent = '0';
+  document.getElementById('cnt-sent').textContent = '0';
+  document.getElementById('cnt-fail').textContent = '0';
+  document.getElementById('cnt-last').textContent = '-';
+}
+
+function updateReportCounts(reports) {
+  const list = Array.isArray(reports) ? reports : [];
+  let sent = 0;
+  let fail = 0;
+  list.forEach(r => {
+    const st = String(r.status || '');
+    if (st.startsWith('Sent') || st.startsWith('Delivered') || st.startsWith('Pending')) {
+      sent += 1;
+    } else {
+      fail += 1;
+    }
+  });
+  document.getElementById('cnt-total').textContent = String(list.length);
+  document.getElementById('cnt-sent').textContent = String(sent);
+  document.getElementById('cnt-fail').textContent = String(fail);
+  document.getElementById('cnt-last').textContent = list.length ? (list[0].status || '-') : '-';
 }
 
 function getValidPhoneInput() {
@@ -373,6 +432,7 @@ async function refresh() {
     const { ok: repOk, data: reports } = await safeJsonFetch('/live_reports');
     const body = document.getElementById('report-body');
     if (repOk && Array.isArray(reports)) {
+      updateReportCounts(reports);
       if (reports.length === 0) {
         body.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#888">Abhi koi report nahi...</td></tr>';
       } else {
