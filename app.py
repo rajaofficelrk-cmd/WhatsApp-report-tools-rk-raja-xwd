@@ -1,7 +1,6 @@
 import os
 import time
 import uuid
-import shutil
 import threading
 import urllib.parse
 import traceback
@@ -21,10 +20,13 @@ PORT = int(os.environ.get("PORT", 5000))
 IS_RENDER = os.environ.get("RENDER", "") != ""
 HEADLESS = os.environ.get("HEADLESS", "true" if IS_RENDER else "false").lower() == "true"
 
-USER_DATA_DIR = os.environ.get(
-    "WA_PROFILE_DIR",
-    os.path.join(os.getcwd(), "wa_profile")
+# Tip: If you attach a Render Disk at /var/data, set WA_PROFILE_DIR=/var/data/wa_profile
+DEFAULT_PROFILE_DIR = (
+    "/opt/render/project/src/wa_profile"
+    if os.path.isdir("/opt/render/project/src")
+    else os.path.join(os.getcwd(), "wa_profile")
 )
+USER_DATA_DIR = os.environ.get("WA_PROFILE_DIR", DEFAULT_PROFILE_DIR)
 os.makedirs(USER_DATA_DIR, exist_ok=True)
 
 PROOF_FILE = os.path.join(os.getcwd(), "proof_last.png")
@@ -97,6 +99,7 @@ def _init_browser_locked():
     opts.add_argument("--disable-blink-features=AutomationControlled")
     opts.add_argument("--disable-notifications")
     opts.add_argument("--disable-popup-blocking")
+    opts.add_argument("--lang=en-US")
     opts.add_argument(
         "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -110,16 +113,6 @@ def _init_browser_locked():
     _browser = webdriver.Chrome(options=opts)
     _browser.set_page_load_timeout(60)
     _browser.get("https://web.whatsapp.com")
-
-    # Wait until either chat list (#side) or QR canvas appears
-    deadline = time.time() + 30
-    while time.time() < deadline:
-        try:
-            if _browser.find_elements(By.ID, "side") or _browser.find_elements(By.CSS_SELECTOR, "canvas"):
-                break
-        except Exception:
-            pass
-        time.sleep(0.5)
 
 
 def get_browser(force_new=False):
@@ -139,17 +132,41 @@ def get_browser(force_new=False):
         return _browser
 
 
-def is_whatsapp_logged_in(driver):
+def check_login_state_now(driver):
+    """Returns True if logged in, False if QR screen visible, None if still loading."""
     try:
-        if driver.find_elements(By.ID, "side"):
-            return True
-        if driver.find_elements(By.CSS_SELECTOR, 'div[aria-label="Chat list"]'):
+        if driver.find_elements(By.ID, "side") or driver.find_elements(By.CSS_SELECTOR, 'div[aria-label="Chat list"]'):
             return True
         if driver.find_elements(By.CSS_SELECTOR, "canvas"):
             return False
-        return False
+        return None
     except Exception:
-        return False
+        return None
+
+
+def wait_for_login_state(driver, timeout=25):
+    """Waits for WhatsApp Web to finish initial sync and return True (logged in) or False (QR/logged out)."""
+    deadline = time.time() + timeout
+    last_state = None
+    while time.time() < deadline:
+        st = check_login_state_now(driver)
+        if st is True:
+            return True
+        if st is False:
+            last_state = False
+        time.sleep(0.6)
+    return bool(last_state)
+
+
+def ensure_logged_in(driver, timeout=25):
+    global logged_in_cache
+    logged = wait_for_login_state(driver, timeout=timeout)
+    with lock:
+        logged_in_cache = logged
+    if not logged:
+        save_qr_screenshot(driver)
+        save_proof_screenshot(driver)
+    return logged
 
 
 def save_qr_screenshot(driver):
@@ -173,10 +190,6 @@ def save_proof_screenshot(driver):
 
 
 def normalize_phone(raw):
-    """
-    Returns (display_phone_with_plus, wa_digits_only) or (None, None).
-    Defaults 10-digit numbers to India (+91).
-    """
     digits = "".join(ch for ch in str(raw) if ch.isdigit())
     if len(digits) == 10:
         digits = "91" + digits
@@ -249,7 +262,7 @@ def _record_log(phone_disp, status, detail, token, dur):
 
 # ----------------- REAL SEND -----------------
 def send_one_real(phone, message):
-    global last_error, logged_in_cache
+    global last_error
 
     start = time.time()
     status = "Failed"
@@ -268,14 +281,8 @@ def send_one_real(phone, message):
         try:
             driver = get_browser()
 
-            if not is_whatsapp_logged_in(driver):
-                with lock:
-                    logged_in_cache = False
-                save_qr_screenshot(driver)
+            if not ensure_logged_in(driver, timeout=25):
                 raise RuntimeError("WhatsApp logged in nahi hai. /qr par QR scan karo.")
-
-            with lock:
-                logged_in_cache = True
 
             url = (
                 "https://web.whatsapp.com/send"
@@ -314,7 +321,6 @@ def send_one_real(phone, message):
                 save_proof_screenshot(driver)
                 raise RuntimeError("Message box load nahi hua (timeout)")
 
-            # Ensure text is actually present in compose box
             try:
                 driver.execute_script("arguments[0].focus();", msgbox)
                 msgbox.click()
@@ -324,7 +330,6 @@ def send_one_real(phone, message):
 
             current_text = (msgbox.get_attribute("textContent") or msgbox.text or "").strip()
             if token not in current_text:
-                # Clear any partial text and type cleanly
                 msgbox.send_keys(Keys.CONTROL + "a")
                 msgbox.send_keys(Keys.BACKSPACE)
                 msgbox.send_keys(full_msg)
@@ -333,7 +338,6 @@ def send_one_real(phone, message):
             if not _click_send_button(driver, msgbox):
                 raise RuntimeError("Send button click nahi ho paya")
 
-            # Wait for outgoing message bubble containing token
             bubble_xpath = f'//div[contains(@class,"message-out")][.//*[contains(text(), "{token}")]]'
             WebDriverWait(driver, 20).until(
                 EC.presence_of_element_located((By.XPATH, bubble_xpath))
@@ -387,7 +391,7 @@ def is_success_status(s):
 
 # ----------------- LOOKUP NUMBER DATA -----------------
 def lookup_number(phone):
-    global last_error, logged_in_cache
+    global last_error
 
     start = time.time()
     disp_phone, wa_digits = normalize_phone(phone)
@@ -398,6 +402,7 @@ def lookup_number(phone):
         "phone": disp_phone,
         "name": "",
         "about": "",
+        "business_info": [],
         "profile_pic": "",
         "messages": [],
         "valid": False,
@@ -409,14 +414,8 @@ def lookup_number(phone):
         try:
             driver = get_browser()
 
-            if not is_whatsapp_logged_in(driver):
-                with lock:
-                    logged_in_cache = False
-                save_qr_screenshot(driver)
+            if not ensure_logged_in(driver, timeout=25):
                 return {"error": "WhatsApp logged in nahi hai. /qr par scan karo"}
-
-            with lock:
-                logged_in_cache = True
 
             driver.get(f"https://web.whatsapp.com/send?phone={wa_digits}")
 
@@ -442,28 +441,83 @@ def lookup_number(phone):
                 result["valid"] = False
                 result["note"] = "Number WhatsApp par registered nahi hai"
                 result["duration"] = round(time.time() - start, 2)
+                save_proof_screenshot(driver)
                 return result
 
             if not loaded:
                 result["note"] = "Chat load nahi hua (timeout)"
                 result["duration"] = round(time.time() - start, 2)
+                save_proof_screenshot(driver)
                 return result
 
             result["valid"] = True
+            time.sleep(1.5)
 
+            # 1. Header Name + Avatar
             try:
                 header = driver.find_element(By.CSS_SELECTOR, "#main header")
+                candidates = []
                 for el in header.find_elements(By.CSS_SELECTOR, 'span[dir="auto"]'):
                     txt = (el.get_attribute("title") or el.text or "").strip()
-                    if txt and len(txt) < 100:
-                        result["name"] = txt
-                        break
+                    if txt and len(txt) < 120 and "click here for contact info" not in txt.lower():
+                        candidates.append(txt)
+                if candidates:
+                    result["name"] = candidates[0]
+
                 imgs = header.find_elements(By.CSS_SELECTOR, "img")
-                if imgs:
-                    result["profile_pic"] = imgs[0].get_attribute("src") or ""
+                for img in imgs:
+                    src = img.get_attribute("src") or ""
+                    if src.startswith("http") or src.startswith("data:image"):
+                        result["profile_pic"] = src
+                        break
             except Exception:
                 pass
 
+            # 2. Open Contact / Business Info Drawer for About, Category, Address, Hours
+            try:
+                header_el = driver.find_element(By.CSS_SELECTOR, "#main header")
+                header_el.click()
+                time.sleep(2.2)
+
+                # Grab profile image from drawer if header didn't have one
+                if not result["profile_pic"]:
+                    drawer_imgs = driver.find_elements(By.CSS_SELECTOR, 'section img, div[role="region"] img')
+                    for img in drawer_imgs:
+                        src = img.get_attribute("src") or ""
+                        if src.startswith("http") or src.startswith("data:image"):
+                            result["profile_pic"] = src
+                            break
+
+                skip_phrases = {
+                    "contact info", "business info", "about", "phone number",
+                    "encryption", "messages are end-to-end encrypted", "media, links and docs",
+                    "mute notifications", "starred messages", "disappearing messages",
+                    "block", "report", "delete chat", "add to favourites", "add to favorites",
+                }
+                collected = []
+                for el in driver.find_elements(By.XPATH, '//section//span[@dir="auto"] | //section//div[@dir="auto"]'):
+                    txt = (el.get_attribute("title") or el.text or "").strip()
+                    if not txt or len(txt) > 300:
+                        continue
+                    low = txt.lower()
+                    if low in skip_phrases or low == result["name"].lower():
+                        continue
+                    if txt not in collected:
+                        collected.append(txt)
+
+                if collected:
+                    result["about"] = collected[0]
+                    result["business_info"] = collected[:10]
+
+                try:
+                    driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+                except Exception:
+                    pass
+                time.sleep(0.8)
+            except Exception:
+                pass
+
+            # 3. Recent visible messages
             try:
                 msg_nodes = driver.find_elements(By.CSS_SELECTOR, "div[data-id]")
                 parsed = []
@@ -545,11 +599,7 @@ def qr_page():
     try:
         with browser_lock:
             driver = get_browser()
-            logged = is_whatsapp_logged_in(driver)
-            with lock:
-                logged_in_cache = logged
-            if not logged:
-                save_qr_screenshot(driver)
+            logged = ensure_logged_in(driver, timeout=20)
 
         if logged:
             return Response(
@@ -664,6 +714,7 @@ def status():
             "running": is_running,
             "logged_in": logged_in_cache,
             "headless": HEADLESS,
+            "profile_dir": USER_DATA_DIR,
             "config": dict(current_config) if is_running else None,
             "last_error": last_error,
             "proof_time": last_proof_time
