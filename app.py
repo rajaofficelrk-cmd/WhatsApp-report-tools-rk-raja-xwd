@@ -5,6 +5,7 @@ import uuid
 import threading
 import urllib.parse
 import traceback
+import requests
 from flask import Flask, request, jsonify, send_from_directory, Response
 
 from selenium import webdriver
@@ -21,13 +22,12 @@ PORT = int(os.environ.get("PORT", 5000))
 IS_RENDER = os.environ.get("RENDER", "") != ""
 HEADLESS = os.environ.get("HEADLESS", "true" if IS_RENDER else "false").lower() == "true"
 
-DEFAULT_PROFILE_DIR = (
-    "/opt/render/project/src/wa_profile"
+BASE_PROFILE_ROOT = (
+    "/opt/render/project/src/wa_profiles"
     if os.path.isdir("/opt/render/project/src")
-    else os.path.join(os.getcwd(), "wa_profile")
+    else os.path.join(os.getcwd(), "wa_profiles")
 )
-USER_DATA_DIR = os.environ.get("WA_PROFILE_DIR", DEFAULT_PROFILE_DIR)
-os.makedirs(USER_DATA_DIR, exist_ok=True)
+os.makedirs(BASE_PROFILE_ROOT, exist_ok=True)
 
 PROOF_FILE = os.path.join(os.getcwd(), "proof_last.png")
 QR_FILE = os.path.join(os.getcwd(), "qr.png")
@@ -44,6 +44,12 @@ CHROME_CANDIDATES = [
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
 ]
 
+USER_AGENTS = [
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+]
+
 # ----------------- GLOBAL STATE -----------------
 report_logs = []
 live_steps = []
@@ -51,11 +57,31 @@ is_running = False
 current_config = {}
 lock = threading.Lock()
 browser_lock = threading.RLock()
+
 _browser = None
+_active_profile_id = "default"
 last_error = ""
 logged_in_cache = False
 last_proof_time = 0
 active_step = "Idle"
+
+api_pool = []
+api_index = 0
+ua_index = 0
+
+stats_counter = {
+    "total_attempts": 0,
+    "success_count": 0,
+    "failed_count": 0,
+    "api_rotations": 0,
+}
+
+
+def get_profile_dir(profile_id="default"):
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", (profile_id or "default").strip()) or "default"
+    path = os.path.join(BASE_PROFILE_ROOT, safe_id)
+    os.makedirs(path, exist_ok=True)
+    return path
 
 
 def push_step(step_text, target=""):
@@ -64,11 +90,8 @@ def push_step(step_text, target=""):
     label = f"{step_text} ({target})" if target else step_text
     with lock:
         active_step = label
-        live_steps.insert(0, {
-            "time": ts,
-            "step": label,
-        })
-        if len(live_steps) > 40:
+        live_steps.insert(0, {"time": ts, "step": label})
+        if len(live_steps) > 60:
             live_steps.pop()
 
 
@@ -79,9 +102,9 @@ def find_chrome_binary():
     return None
 
 
-def _clear_stale_profile_locks():
+def _clear_stale_profile_locks(pdir):
     for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
-        p = os.path.join(USER_DATA_DIR, lock_name)
+        p = os.path.join(pdir, lock_name)
         if os.path.exists(p) or os.path.islink(p):
             try:
                 os.remove(p)
@@ -99,29 +122,73 @@ def _quit_browser_locked():
         _browser = None
 
 
-def _init_browser_locked():
-    global _browser
-    push_step("Chrome browser launch ho raha hai...")
-    _clear_stale_profile_locks()
+def _next_ua_locked():
+    global ua_index
+    ua = USER_AGENTS[ua_index % len(USER_AGENTS)]
+    ua_index += 1
+    return ua
+
+
+def set_api_endpoints(raw_list):
+    global api_pool, api_index
+    if isinstance(raw_list, str):
+        items = [x.strip() for x in re.split(r"[,\n]+", raw_list) if x.strip()]
+    elif isinstance(raw_list, list):
+        items = [str(x).strip() for x in raw_list if str(x).strip()]
+    else:
+        items = []
+
+    with lock:
+        api_pool = items
+        api_index = 0
+        if items:
+            stats_counter["api_rotations"] += 1
+    push_step(f"API pool updated ({len(items)} endpoints)")
+
+
+def rotate_api_endpoint():
+    global api_index
+    with lock:
+        if not api_pool:
+            return "internal://whatsapp-web"
+        ep = api_pool[api_index % len(api_pool)]
+        api_index = (api_index + 1) % len(api_pool)
+        stats_counter["api_rotations"] += 1
+        return ep
+
+
+def _notify_external_api(endpoint, payload):
+    if not endpoint or endpoint.startswith("internal://"):
+        return
+    try:
+        requests.post(endpoint, json=payload, timeout=5)
+    except Exception:
+        pass
+
+
+def _init_browser_locked(profile_id="default"):
+    global _browser, _active_profile_id
+    pdir = get_profile_dir(profile_id)
+    _active_profile_id = profile_id
+    push_step(f"Chrome launch ho raha hai [Profile: {profile_id}]...")
+    _clear_stale_profile_locks(pdir)
 
     opts = Options()
     binary = find_chrome_binary()
     if binary:
         opts.binary_location = binary
 
-    opts.add_argument(f"--user-data-dir={USER_DATA_DIR}")
+    ua = _next_ua_locked()
+    opts.add_argument(f"--user-data-dir={pdir}")
     opts.add_argument("--no-sandbox")
     opts.add_argument("--disable-dev-shm-usage")
     opts.add_argument("--disable-gpu")
-    opts.add_argument("--window-size=1920,1080")
+    opts.add_argument("--window-size=1366,900")
     opts.add_argument("--disable-blink-features=AutomationControlled")
     opts.add_argument("--disable-notifications")
     opts.add_argument("--disable-popup-blocking")
     opts.add_argument("--lang=en-US")
-    opts.add_argument(
-        "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    )
+    opts.add_argument(f"--user-agent={ua}")
     if HEADLESS:
         opts.add_argument("--headless=new")
 
@@ -130,13 +197,16 @@ def _init_browser_locked():
 
     _browser = webdriver.Chrome(options=opts)
     _browser.set_page_load_timeout(60)
-    push_step("web.whatsapp.com open ho raha hai...")
+    push_step("web.whatsapp.com open ho raha hai...", profile_id)
     _browser.get("https://web.whatsapp.com")
 
 
-def get_browser(force_new=False):
-    global _browser
+def get_browser(profile_id="default", force_new=False):
+    global _browser, _active_profile_id
     with browser_lock:
+        if profile_id and profile_id != _active_profile_id and _browser is not None:
+            _quit_browser_locked()
+
         if force_new:
             _quit_browser_locked()
 
@@ -147,7 +217,7 @@ def get_browser(force_new=False):
             except Exception:
                 _quit_browser_locked()
 
-        _init_browser_locked()
+        _init_browser_locked(profile_id or "default")
         return _browser
 
 
@@ -189,7 +259,7 @@ def check_login_state_now(driver):
 
 
 def wait_for_login_state(driver, timeout=20):
-    push_step("WhatsApp login session check ho raha hai...")
+    push_step("WhatsApp login status check ho raha hai...")
     deadline = time.time() + timeout
     while time.time() < deadline:
         st = check_login_state_now(driver)
@@ -205,11 +275,11 @@ def ensure_logged_in(driver, timeout=20):
     with lock:
         logged_in_cache = logged
     if not logged:
-        push_step("Login nahi mila — /pair ya /qr se apna number link karo")
+        push_step("Account link nahi hai — pair code ya QR se link karo")
         save_qr_screenshot(driver)
         save_proof_screenshot(driver)
     else:
-        push_step("WhatsApp session active hai")
+        push_step("WhatsApp session linked & active hai")
     return logged
 
 
@@ -240,6 +310,23 @@ def normalize_phone(raw):
     if len(digits) < 11 or len(digits) > 15:
         return None, None
     return "+" + digits, digits
+
+
+def parse_target_phones(raw_input):
+    if isinstance(raw_input, list):
+        parts = [str(x).strip() for x in raw_input if str(x).strip()]
+    else:
+        parts = [x.strip() for x in re.split(r"[,\n;]+", str(raw_input or "")) if x.strip()]
+
+    cleaned = []
+    seen = set()
+    for p in parts:
+        disp, _ = normalize_phone(p)
+        key = disp or p
+        if key and key not in seen:
+            seen.add(key)
+            cleaned.append(key)
+    return cleaned
 
 
 def _invalid_xpath():
@@ -290,17 +377,29 @@ def _click_send_button(driver, msgbox):
         return False
 
 
-def _record_log(phone_disp, status, detail, token, dur):
+def is_success_status(s):
+    return s in ("Sent ✓", "Delivered ✓✓", "Pending 🕒")
+
+
+def _record_log(phone_disp, status, detail, token, dur, api_used=""):
+    ok = is_success_status(status)
     with lock:
+        stats_counter["total_attempts"] += 1
+        if ok:
+            stats_counter["success_count"] += 1
+        else:
+            stats_counter["failed_count"] += 1
+
         report_logs.insert(0, {
             "phone": phone_disp,
             "status": status,
             "detail": detail,
             "token": token,
+            "api_used": api_used or "internal",
             "duration_seconds": dur,
             "timestamp": time.strftime("%H:%M:%S"),
         })
-        if len(report_logs) > 200:
+        if len(report_logs) > 400:
             report_logs.pop()
 
 
@@ -335,15 +434,17 @@ def extract_pair_code_from_page(driver):
     return None
 
 
-def request_pair_code(phone_raw):
+def request_pair_code(phone_raw, profile_id="default"):
     global logged_in_cache
     disp_phone, digits = normalize_phone(phone_raw)
     if not digits:
-        return {"error": "Sahi number daalo (jaise +919876543210)"}
+        return {"error": "Sahi number daalo (10-digit ya +91 ke saath)"}
+
+    prof = (profile_id or "default").strip() or "default"
 
     with browser_lock:
-        push_step("Pair code generate ho raha hai", disp_phone)
-        driver = get_driver() if "get_driver" in globals() else get_browser()
+        push_step(f"Pair code generate ho raha hai [{prof}]", disp_phone)
+        driver = get_browser(profile_id=prof, force_new=False)
 
         deadline = time.time() + 25
         while time.time() < deadline:
@@ -351,7 +452,8 @@ def request_pair_code(phone_raw):
                 with lock:
                     logged_in_cache = True
                 driver.save_screenshot(PAIR_PROOF_FILE)
-                return {"logged_in": True, "proof_url": "/pair_proof.png"}
+                push_step(f"Account [{prof}] pehle se link hai", disp_phone)
+                return {"logged_in": True, "profile_id": prof, "proof_url": "/pair_proof.png"}
             if driver.find_elements(By.CSS_SELECTOR, "canvas") or driver.find_elements(By.TAG_NAME, "input"):
                 break
             time.sleep(0.5)
@@ -411,49 +513,53 @@ def request_pair_code(phone_raw):
         driver.save_screenshot(PAIR_PROOF_FILE)
 
         if found_code:
-            push_step(f"Pair code mila: {found_code}", disp_phone)
+            push_step(f"Pair code ready [{prof}]: {found_code}", disp_phone)
             return {
                 "logged_in": False,
+                "profile_id": prof,
                 "code": found_code,
                 "phone": disp_phone,
                 "proof_url": "/pair_proof.png"
             }
 
-        push_step("Pair code nahi mila — pair_proof.png dekho", disp_phone)
+        push_step("Pair code text nahi mila — pair_proof.png dekho", disp_phone)
         return {
             "logged_in": False,
-            "error": "Pair code screen par nahi dikha. Neeche preview dekho.",
+            "profile_id": prof,
+            "error": "Pair code screen par nahi dikha. Neeche preview dekho ya /qr scan karo.",
             "proof_url": "/pair_proof.png"
         }
 
 
 # ----------------- REAL SEND -----------------
-def send_one_real(phone, message):
+def send_one_real(phone, message, profile_id="default", rotate_api_each=True):
     global last_error
 
     start = time.time()
     status = "Failed"
     detail = ""
     token = uuid.uuid4().hex[:6].upper()
+    api_used = rotate_api_endpoint() if rotate_api_each else (api_pool[0] if api_pool else "internal://whatsapp-web")
 
     disp_phone, wa_digits = normalize_phone(phone)
     if not wa_digits:
         dur = round(time.time() - start, 2)
-        push_step("Invalid number format", str(phone))
-        _record_log(str(phone).strip() or "Unknown", "Invalid Number", "Phone format galat hai", token, dur)
+        push_step("Invalid target number", str(phone))
+        _record_log(str(phone).strip() or "Unknown", "Invalid Number", "Phone format galat hai", token, dur, api_used)
         return dur, "Invalid Number", "Phone format galat hai"
 
     full_msg = f"{message} [ID:{token}]"
-    push_step("Target number par report bheja ja raha hai", f"{disp_phone} | ID:{token}")
+    prof = (profile_id or "default").strip() or "default"
+    push_step(f"Report bheja ja raha hai [{prof}]", f"{disp_phone} | ID:{token}")
 
     with browser_lock:
         try:
-            driver = get_browser()
+            driver = get_browser(profile_id=prof, force_new=False)
 
             if not ensure_logged_in(driver, timeout=20):
-                raise RuntimeError("Apna WhatsApp pehle /pair ya /qr se link karo.")
+                raise RuntimeError(f"Profile '{prof}' link nahi hai. Pair code ya QR se link karo.")
 
-            push_step("Target chat open ho raha hai", disp_phone)
+            push_step("Target WhatsApp chat open ho raha hai", disp_phone)
             url = (
                 "https://web.whatsapp.com/send"
                 f"?phone={wa_digits}"
@@ -461,7 +567,7 @@ def send_one_real(phone, message):
             )
             driver.get(url)
 
-            push_step("Message box ka wait ho raha hai", disp_phone)
+            push_step("Chat box ka wait ho raha hai", disp_phone)
             msgbox = None
             invalid_found = False
             deadline = time.time() + 25
@@ -486,37 +592,37 @@ def send_one_real(phone, message):
 
             if invalid_found:
                 save_proof_screenshot(driver)
-                raise RuntimeError("Number invalid ya WhatsApp par registered nahi hai")
+                raise RuntimeError("Number invalid ya WhatsApp par nahi hai")
 
             if msgbox is None:
                 save_proof_screenshot(driver)
-                raise RuntimeError("Message box load nahi hua (timeout)")
+                raise RuntimeError("Message box load nahi hua")
 
-            push_step("Report type & send ho raha hai", f"{disp_phone} | ID:{token}")
+            push_step("Message send ho raha hai", f"{disp_phone} | ID:{token}")
             try:
                 driver.execute_script("arguments[0].focus();", msgbox)
                 msgbox.click()
             except Exception:
                 pass
-            time.sleep(0.3)
+            time.sleep(0.25)
 
             current_text = (msgbox.get_attribute("textContent") or msgbox.text or "").strip()
             if token not in current_text:
                 msgbox.send_keys(Keys.CONTROL + "a")
                 msgbox.send_keys(Keys.BACKSPACE)
                 msgbox.send_keys(full_msg)
-                time.sleep(0.7)
+                time.sleep(0.6)
 
             if not _click_send_button(driver, msgbox):
-                raise RuntimeError("Send button click nahi ho paya")
+                raise RuntimeError("Send button click nahi hua")
 
-            push_step("Sent message verify ho raha hai", f"ID:{token}")
+            push_step("Report delivery verify ho rahi hai", f"ID:{token}")
             bubble_xpath = f'//div[contains(@class,"message-out")][.//*[contains(text(), "{token}")]]'
             WebDriverWait(driver, 18).until(
                 EC.presence_of_element_located((By.XPATH, bubble_xpath))
             )
 
-            time.sleep(1.5)
+            time.sleep(1.2)
 
             tick_status = "Sent ✓"
             try:
@@ -533,9 +639,16 @@ def send_one_real(phone, message):
                 pass
 
             status = tick_status
-            detail = f"Report laga on {disp_phone} (ID:{token})"
+            detail = f"Report laga on {disp_phone} via {api_used}"
             save_proof_screenshot(driver)
-            push_step(f"Live report status: {status}", disp_phone)
+            push_step(f"Report laga: {status}", disp_phone)
+            _notify_external_api(api_used, {
+                "phone": disp_phone,
+                "status": status,
+                "token": token,
+                "profile_id": prof,
+                "timestamp": time.strftime("%H:%M:%S"),
+            })
 
         except Exception as e:
             detail = str(e)[:200]
@@ -547,239 +660,412 @@ def send_one_real(phone, message):
             if "invalid session" in low or "chrome not reachable" in low or "disconnected" in low:
                 _quit_browser_locked()
 
-            if "invalid" in low or "registered nahi" in low:
+            if "invalid" in low or "nahi hai" in low:
                 status = "Invalid Number"
-            elif "link karo" in low or "logged in" in low:
+            elif "link nahi hai" in low:
                 status = "Not Logged In"
             else:
                 status = "Failed"
 
-            push_step(f"Failed: {status}", disp_phone)
+            push_step(f"Report status: {status}", disp_phone)
 
     dur = round(time.time() - start, 2)
-    _record_log(disp_phone, status, detail, token, dur)
+    _record_log(disp_phone, status, detail, token, dur, api_used)
     return dur, status, detail
 
 
-def is_success_status(s):
-    return s in ("Sent ✓", "Delivered ✓✓", "Pending 🕒")
-
-
-# ----------------- LOOKUP NUMBER DATA -----------------
-def lookup_number(phone):
-    global last_error
-
-    start = time.time()
-    disp_phone, wa_digits = normalize_phone(phone)
-    if not wa_digits:
-        return {"error": "Phone format galat hai", "duration": 0}
-
-    push_step("Contact & business data fetch ho raha hai", disp_phone)
-
-    result = {
-        "phone": disp_phone,
-        "name": "",
-        "about": "",
-        "business_info": [],
-        "profile_pic": "",
-        "messages": [],
-        "valid": False,
-        "note": "",
-        "duration": 0,
-    }
-
-    with browser_lock:
-        try:
-            driver = get_browser()
-
-            if not ensure_logged_in(driver, timeout=20):
-                return {"error": "Apna WhatsApp pehle /pair ya /qr se link karo."}
-
-            push_step("Target chat open ho raha hai", disp_phone)
-            driver.get(f"https://web.whatsapp.com/send?phone={wa_digits}")
-
-            deadline = time.time() + 25
-            loaded = False
-            invalid = False
-            while time.time() < deadline:
-                try:
-                    if driver.find_elements(By.XPATH, _invalid_xpath()):
-                        invalid = True
-                        break
-                except Exception:
-                    pass
-                try:
-                    if driver.find_elements(By.CSS_SELECTOR, "#main header"):
-                        loaded = True
-                        break
-                except Exception:
-                    pass
-                time.sleep(0.5)
-
-            if invalid:
-                result["valid"] = False
-                result["note"] = "Number WhatsApp par registered nahi hai"
-                result["duration"] = round(time.time() - start, 2)
-                save_proof_screenshot(driver)
-                return result
-
-            if not loaded:
-                result["note"] = "Chat load nahi hua (timeout)"
-                result["duration"] = round(time.time() - start, 2)
-                save_proof_screenshot(driver)
-                return result
-
-            result["valid"] = True
-            time.sleep(1.2)
-
-            try:
-                header = driver.find_element(By.CSS_SELECTOR, "#main header")
-                candidates = []
-                for el in header.find_elements(By.CSS_SELECTOR, 'span[dir="auto"]'):
-                    txt = (el.get_attribute("title") or el.text or "").strip()
-                    if txt and len(txt) < 120 and "click here for contact info" not in txt.lower():
-                        candidates.append(txt)
-                if candidates:
-                    result["name"] = candidates[0]
-
-                imgs = header.find_elements(By.CSS_SELECTOR, "img")
-                for img in imgs:
-                    src = img.get_attribute("src") or ""
-                    if src.startswith("http") or src.startswith("data:image"):
-                        result["profile_pic"] = src
-                        break
-            except Exception:
-                pass
-
-            try:
-                header_el = driver.find_element(By.CSS_SELECTOR, "#main header")
-                header_el.click()
-                time.sleep(2.0)
-
-                if not result["profile_pic"]:
-                    drawer_imgs = driver.find_elements(By.CSS_SELECTOR, 'section img, div[role="region"] img')
-                    for img in drawer_imgs:
-                        src = img.get_attribute("src") or ""
-                        if src.startswith("http") or src.startswith("data:image"):
-                            result["profile_pic"] = src
-                            break
-
-                skip_phrases = {
-                    "contact info", "business info", "about", "phone number",
-                    "encryption", "messages are end-to-end encrypted", "media, links and docs",
-                    "mute notifications", "starred messages", "disappearing messages",
-                    "block", "report", "delete chat", "add to favourites", "add to favorites",
-                }
-                collected = []
-                for el in driver.find_elements(By.XPATH, '//section//span[@dir="auto"] | //section//div[@dir="auto"]'):
-                    txt = (el.get_attribute("title") or el.text or "").strip()
-                    if not txt or len(txt) > 300:
-                        continue
-                    low = txt.lower()
-                    if low in skip_phrases or low == result["name"].lower():
-                        continue
-                    if txt not in collected:
-                        collected.append(txt)
-
-                if collected:
-                    result["about"] = collected[0]
-                    result["business_info"] = collected[:12]
-
-                try:
-                    driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
-                except Exception:
-                    pass
-                time.sleep(0.6)
-            except Exception:
-                pass
-
-            try:
-                msg_nodes = driver.find_elements(By.CSS_SELECTOR, "div[data-id]")
-                parsed = []
-                for node in msg_nodes[-30:]:
-                    cls = node.get_attribute("class") or ""
-                    direction = "out" if "message-out" in cls else ("in" if "message-in" in cls else "")
-                    if not direction:
-                        continue
-                    spans = node.find_elements(By.CSS_SELECTOR, "span.selectable-text")
-                    text = " ".join((s.text or "").strip() for s in spans).strip()
-                    if not text:
-                        continue
-                    meta = ""
-                    try:
-                        pre = node.find_element(By.CSS_SELECTOR, "div.copyable-text")
-                        meta = pre.get_attribute("data-pre-plain-text") or ""
-                    except Exception:
-                        pass
-                    parsed.append({
-                        "direction": direction,
-                        "text": text[:200],
-                        "meta": meta[:80],
-                    })
-                result["messages"] = parsed[-20:]
-            except Exception:
-                pass
-
-            save_proof_screenshot(driver)
-            push_step("Data fetch complete", result["name"] or disp_phone)
-
-        except Exception as e:
-            with lock:
-                last_error = str(e)[:300]
-            result["note"] = f"Error: {str(e)[:150]}"
-
-    result["duration"] = round(time.time() - start, 2)
-    return result
-
-
-def continuous_worker(phone, message, interval):
+def continuous_worker(phones, message, interval, profile_id="default"):
     global is_running
     consecutive_not_logged_in = 0
+    idx = 0
+
     while True:
         with lock:
             if not is_running:
                 break
 
-        _, st, _ = send_one_real(phone, f"{message} | {time.strftime('%H:%M:%S')}")
+        target_phone = phones[idx % len(phones)]
+        idx += 1
 
-        if st == "Not Logged In":
+        send_one_real(target_phone, f"{message} | {time.strftime('%H:%M:%S')}", profile_id=profile_id, rotate_api_each=True)
+
+        with lock:
+            last_st = report_logs[0]["status"] if report_logs else ""
+        if last_st == "Not Logged In":
             consecutive_not_logged_in += 1
             if consecutive_not_logged_in >= 2:
                 with lock:
                     is_running = False
-                push_step("Continuous loop ruk gaya (account link nahi hai)")
+                push_step("Auto-stop: pehle apna number pair/link karo")
                 break
         else:
             consecutive_not_logged_in = 0
 
-        waited = 0
+        waited = 0.0
+        step_sleep = 0.5
         while waited < interval:
             with lock:
                 if not is_running:
                     break
-            time.sleep(1)
-            waited += 1
+            time.sleep(step_sleep)
+            waited += step_sleep
 
         with lock:
             if not is_running:
                 break
 
 
+# ----------------- MAIN UI -----------------
+MAIN_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Multi-Number Pair + Rotating API Report Dashboard</title>
+<style>
+  body { font-family: Arial, sans-serif; max-width: 1020px; margin: 18px auto;
+         padding: 10px; background: #111b21; color: #e9edef; }
+  .card { background: #202c33; padding: 20px; border-radius: 12px;
+          margin-bottom: 15px; box-shadow: 0 4px 14px rgba(0,0,0,.35); }
+  h1, h3 { margin-top: 0; color: #25D366; }
+  label { display: block; margin-top: 10px; font-weight: bold; font-size: 13px; color: #d1d7db; }
+  input, textarea { width: 100%; padding: 10px; box-sizing: border-box; margin-top: 5px;
+                    border: 1px solid #374151; border-radius: 7px; font-size: 14px;
+                    background: #111b21; color: #fff; font-family: Arial, sans-serif; }
+  textarea { min-height: 76px; resize: vertical; }
+  button { border: none; padding: 10px 15px; border-radius: 7px;
+           cursor: pointer; font-weight: bold; margin: 10px 6px 0 0; font-size: 13px; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .green { background: #25D366; color: #111b21; }
+  .red { background: #ef4444; color: #fff; }
+  .blue { background: #3b82f6; color: #fff; }
+  .purple { background: #8b5cf6; color: #fff; }
+  .gray { background: #374151; color: #fff; }
+  .pair-box { margin-top: 12px; padding: 14px; background: #111b21;
+              border: 2px dashed #25D366; border-radius: 10px; text-align: center; }
+  .pair-code { font-size: 26px; font-weight: bold; letter-spacing: 5px;
+               color: #25D366; margin: 6px 0; }
+  .stats-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 12px; }
+  .stat-box { background: #111b21; padding: 12px; border-radius: 8px; text-align: center;
+              border: 1px solid #2a3942; }
+  .stat-num { font-size: 21px; font-weight: bold; color: #25D366; }
+  .stat-lbl { font-size: 12px; color: #aebac1; margin-top: 3px; }
+  .badge { padding: 3px 8px; border-radius: 5px; font-size: 11px; font-weight: bold; display: inline-block; }
+  .ok { background: #25D366; color: #111b21; }
+  .fail { background: #ef4444; color: #fff; }
+  .pend { background: #f59e0b; color: #111b21; }
+  .run { background: #25D366; color: #111b21; }
+  .stop { background: #4b5563; color: #fff; }
+  .live-bar { background: #111b21; border-left: 4px solid #25D366;
+              padding: 10px 12px; border-radius: 8px; margin-top: 12px; font-size: 13px; }
+  .step-feed { max-height: 140px; overflow-y: auto; margin-top: 8px; font-size: 12px; color: #d1d7db; }
+  .step-item { padding: 3px 0; border-bottom: 1px dashed #2a3942; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: 8px; border-bottom: 1px solid #2a3942; text-align: left; font-size: 12.5px; }
+  th { background: #075E54; color: #fff; }
+  .proof img, .pair-box img { max-width: 100%; border-radius: 8px; margin-top: 10px;
+                                border: 1px solid #374151; display: none; }
+</style>
+</head>
+<body>
+  <h1>⚡ Multi-Number Pair + Rotating API Report Dashboard</h1>
+
+  <!-- STEP 1: PAIR / SENDER PROFILE -->
+  <div class="card">
+    <h3>1️⃣ Apna Number Pair Code (Link Device / Profile)</h3>
+    <label>Profile ID (jaise default, acc1, acc2 — alag number pair karne ke liye)</label>
+    <input id="profileId" placeholder="acc1" value="default">
+
+    <label>Apna WhatsApp Number (Sender)</label>
+    <input id="myPhone" placeholder="+919876543210" value="+91">
+
+    <button class="green" onclick="generatePairCode()">🔢 Pair Code Nikalo</button>
+    <button class="gray" onclick="window.open('/qr','_blank')">📷 QR Page</button>
+    <button class="gray" onclick="resetBrowser()">♻️ Reset Browser</button>
+
+    <div class="pair-box">
+      <div style="font-size:12px;color:#aebac1;">PAIR CODE</div>
+      <div id="pairCodeDisplay" class="pair-code">--------</div>
+      <div id="pairMsg" style="font-size:13px;color:#d1d7db;">
+        Apna number daal kar code nikalo → Phone WhatsApp: Linked Devices → Link a Device → Link with phone number instead
+      </div>
+      <img id="pairProofImg" src="" alt="Pair preview" />
+    </div>
+  </div>
+
+  <!-- STEP 2: ROTATING API CONFIG -->
+  <div class="card">
+    <h3>2️⃣ Rotating API / Relay Endpoints (Change Hota Rahega)</h3>
+    <label>API / Relay URLs (comma ya new line se multiple daalo — har report ke saath rotate hoga)</label>
+    <textarea id="apiEndpoints" placeholder="https://api1.example.com/hook, https://api2.example.com/hook"></textarea>
+    <button class="purple" onclick="saveAndRotateApi()">🔄 API Pool Save & Rotate</button>
+    <span id="currentApiLabel" style="margin-left:10px;font-size:12.5px;color:#38bdf8;">Active API: internal://whatsapp-web</span>
+  </div>
+
+  <!-- STEP 3: MULTIPLE TARGET NUMBERS & START -->
+  <div class="card">
+    <h3>3️⃣ Multiple Target Numbers (Jinko Report Karni Hai) & Start</h3>
+    <label>Target WhatsApp Numbers (comma ya new line se multiple numbers daalo)</label>
+    <textarea id="targetPhones" placeholder="+919336946133, +919876543210"></textarea>
+
+    <label>Report Message</label>
+    <input id="reportMsg" value="Report">
+
+    <label>Interval (seconds — jaise 5 ya 10)</label>
+    <input id="intervalSec" type="number" value="5" min="1" step="1">
+
+    <div>
+      <button class="green" onclick="startReport()">▶️ Start Multi-Report</button>
+      <button class="red" onclick="stopReport()">⏹️ Stop</button>
+      <button class="blue" onclick="sendBatchOnce()">📤 Sabhi Numbers Par Ek Baar Bhejo</button>
+    </div>
+
+    <p style="margin-top:12px;">
+      Report Loop: <span id="runBadge" class="badge stop">Stopped</span>
+      &nbsp;|&nbsp;
+      Account Link: <span id="loginBadge" class="badge fail">Not Linked</span>
+    </p>
+
+    <div class="stats-grid">
+      <div class="stat-box">
+        <div id="statTotal" class="stat-num">0</div>
+        <div class="stat-lbl">Total Report Lage</div>
+      </div>
+      <div class="stat-box">
+        <div id="statSuccess" class="stat-num">0</div>
+        <div class="stat-lbl">Sent / Delivered</div>
+      </div>
+      <div class="stat-box">
+        <div id="statFailed" class="stat-num" style="color:#ef4444;">0</div>
+        <div class="stat-lbl">Failed / Invalid</div>
+      </div>
+      <div class="stat-box">
+        <div id="statRotations" class="stat-num" style="color:#a78bfa;">0</div>
+        <div class="stat-lbl">API Changes</div>
+      </div>
+    </div>
+
+    <div class="live-bar">
+      <div><b>⚡ Live Status:</b> <span id="activeStep">Idle</span></div>
+      <div id="stepFeed" class="step-feed">
+        <div class="step-item" style="color:#8696a0;">Waiting...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- STEP 4: LIVE REPORTS TABLE -->
+  <div class="card">
+    <h3>📊 Live Reports Log</h3>
+    <table>
+      <thead>
+        <tr><th>Target Number</th><th>Time</th><th>Status</th><th>API Used</th><th>Detail / ID</th><th>Clock</th></tr>
+      </thead>
+      <tbody id="reportBody">
+        <tr><td colspan="6" style="text-align:center;color:#8696a0;">Abhi koi report nahi laga...</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- STEP 5: PROOF SCREENSHOT -->
+  <div class="card proof">
+    <h3>📸 Last Proof Screenshot</h3>
+    <img id="proofImg" src="" alt="Proof" />
+  </div>
+
+<script>
+let lastProof = 0;
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+}
+
+function badgeClass(s) {
+  s = String(s || '');
+  if (s.startsWith('Sent') || s.startsWith('Delivered')) return 'badge ok';
+  if (s.startsWith('Pending')) return 'badge pend';
+  return 'badge fail';
+}
+
+async function generatePairCode() {
+  const phone = document.getElementById('myPhone').value.trim();
+  const profile_id = document.getElementById('profileId').value.trim() || 'default';
+  if (!phone) return alert('Apna number daalo');
+  document.getElementById('pairCodeDisplay').innerText = 'WAIT...';
+  document.getElementById('pairMsg').innerText = 'Pair code generate ho raha hai...';
+
+  const res = await fetch('/pair_code', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({phone, profile_id})
+  });
+  const d = await res.json();
+
+  if (d.logged_in) {
+    document.getElementById('pairCodeDisplay').innerText = 'LINKED ✅';
+    document.getElementById('pairMsg').innerText = `Profile [${profile_id}] pehle se linked hai!`;
+  } else if (d.code) {
+    document.getElementById('pairCodeDisplay').innerText = d.code;
+    document.getElementById('pairMsg').innerText = 'Code aagaya: ' + d.code + ' (Phone Linked Devices mein daalo)';
+  } else {
+    document.getElementById('pairCodeDisplay').innerText = 'CHECK';
+    document.getElementById('pairMsg').innerText = d.error || 'Preview dekho';
+  }
+
+  if (d.proof_url) {
+    const img = document.getElementById('pairProofImg');
+    img.src = d.proof_url + '?t=' + Date.now();
+    img.style.display = 'block';
+  }
+}
+
+async function saveAndRotateApi() {
+  const raw = document.getElementById('apiEndpoints').value;
+  const res = await fetch('/set_apis', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({apis: raw})
+  });
+  const d = await res.json();
+  document.getElementById('currentApiLabel').innerText =
+    'Active APIs: ' + ((d.apis && d.apis.length) ? d.apis.join(' | ') : 'internal://whatsapp-web');
+  refreshAll();
+}
+
+async function startReport() {
+  const phones = document.getElementById('targetPhones').value.trim();
+  const message = document.getElementById('reportMsg').value.trim() || 'Report';
+  const interval = document.getElementById('intervalSec').value || 5;
+  const profile_id = document.getElementById('profileId').value.trim() || 'default';
+  if (!phones) return alert('Kam se kam ek target number daalo');
+
+  const res = await fetch('/start', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({phones, message, interval, profile_id})
+  });
+  const d = await res.json();
+  if (d.error) alert(d.error);
+  refreshAll();
+}
+
+async function stopReport() {
+  await fetch('/stop', {method: 'POST'});
+  refreshAll();
+}
+
+async function sendBatchOnce() {
+  const phones = document.getElementById('targetPhones').value.trim();
+  const message = document.getElementById('reportMsg').value.trim() || 'Report';
+  const profile_id = document.getElementById('profileId').value.trim() || 'default';
+  if (!phones) return alert('Kam se kam ek target number daalo');
+
+  const res = await fetch('/send_batch', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({phones, message, profile_id})
+  });
+  const d = await res.json();
+  if (d.error) alert(d.error);
+  refreshAll();
+}
+
+async function resetBrowser() {
+  const profile_id = document.getElementById('profileId').value.trim() || 'default';
+  await fetch('/reset_browser', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({profile_id})
+  });
+  lastProof = 0;
+  refreshAll();
+}
+
+async function refreshAll() {
+  try {
+    const stRes = await fetch('/status');
+    const s = await stRes.json();
+
+    const rb = document.getElementById('runBadge');
+    if (s.running) {
+      const cnt = (s.config && s.config.phones) ? s.config.phones.length : 1;
+      rb.textContent = `Running (${cnt} nos, ${s.config.interval}s)`;
+      rb.className = 'badge run';
+    } else {
+      rb.textContent = 'Stopped';
+      rb.className = 'badge stop';
+    }
+
+    const lb = document.getElementById('loginBadge');
+    lb.textContent = s.logged_in ? 'Linked ✓' : 'Not Linked';
+    lb.className = 'badge ' + (s.logged_in ? 'ok' : 'fail');
+
+    if (s.stats) {
+      document.getElementById('statTotal').textContent = s.stats.total_attempts;
+      document.getElementById('statSuccess').textContent = s.stats.success_count;
+      document.getElementById('statFailed').textContent = s.stats.failed_count;
+      document.getElementById('statRotations').textContent = s.stats.api_rotations || 0;
+    }
+
+    document.getElementById('activeStep').textContent = s.active_step || 'Idle';
+    if (Array.isArray(s.steps) && s.steps.length) {
+      document.getElementById('stepFeed').innerHTML = s.steps.map(x =>
+        `<div class="step-item"><b>[${esc(x.time)}]</b> ${esc(x.step)}</div>`
+      ).join('');
+    }
+
+    if (s.proof_time && s.proof_time !== lastProof) {
+      lastProof = s.proof_time;
+      const pImg = document.getElementById('proofImg');
+      pImg.src = '/proof.png?t=' + s.proof_time;
+      pImg.style.display = 'block';
+    }
+
+    const repRes = await fetch('/live_reports');
+    const reports = await repRes.json();
+    const tbody = document.getElementById('reportBody');
+    if (!Array.isArray(reports) || reports.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#8696a0;">Abhi koi report nahi laga...</td></tr>';
+    } else {
+      tbody.innerHTML = reports.map(r => `
+        <tr>
+          <td><b>${esc(r.phone)}</b></td>
+          <td>${esc(r.duration_seconds)}s</td>
+          <td><span class="${badgeClass(r.status)}">${esc(r.status)}</span></td>
+          <td><code style="color:#38bdf8;">${esc(r.api_used || 'internal')}</code></td>
+          <td>${esc(r.detail)} <small style="color:#9ca3af;">[${esc(r.token)}]</small></td>
+          <td>${esc(r.timestamp)}</td>
+        </tr>
+      `).join('');
+    }
+  } catch (e) {}
+}
+
+setInterval(refreshAll, 1500);
+refreshAll();
+</script>
+</body>
+</html>
+"""
+
 # ----------------- ROUTES -----------------
 @app.route('/')
 def index():
-    return send_from_directory('.', 'index.html')
+    return Response(MAIN_HTML, mimetype="text/html")
 
 
-@app.route('/pair')
-def pair_page():
-    return send_from_directory('.', 'pair.html')
+@app.route('/set_apis', methods=['POST'])
+def set_apis_route():
+    data = request.get_json(silent=True) or {}
+    set_api_endpoints(data.get("apis", []))
+    return jsonify({"success": True, "apis": list(api_pool)})
 
 
 @app.route('/pair_code', methods=['POST'])
 def pair_code_api():
     data = request.get_json(silent=True) or {}
-    return jsonify(request_pair_code(data.get("phone", "")))
+    return jsonify(request_pair_code(data.get("phone", ""), data.get("profile_id", "default")))
 
 
 @app.route('/pair_proof.png')
@@ -793,40 +1079,32 @@ def pair_proof_png():
 
 @app.route('/qr')
 def qr_page():
+    prof = request.args.get("profile_id", "default")
     try:
         with browser_lock:
-            driver = get_browser()
+            driver = get_browser(profile_id=prof)
             logged = ensure_logged_in(driver, timeout=18)
-
         if logged:
             return Response(
-                "<h2 style='font-family:Arial;color:green'>✅ WhatsApp already logged in!</h2>"
-                "<p><a href='/'>Dashboard par jao</a></p>",
+                "<h2 style='font-family:Arial;color:green;text-align:center;margin-top:40px;'>"
+                "✅ WhatsApp Linked!</h2><p style='text-align:center'><a href='/'>Dashboard</a></p>",
                 mimetype="text/html"
             )
         return Response(
-            "<html><body style='font-family:Arial;text-align:center;background:#f0f2f5'>"
-            "<h2>📱 WhatsApp QR Scan karo</h2>"
-            "<p>Apne phone ke WhatsApp → Linked Devices → Link a Device</p>"
-            "<img src='/qr.png?t=" + str(int(time.time())) + "' "
-            "style='width:300px;height:300px;border:5px solid #25D366;border-radius:10px'/>"
-            "<p style='color:#666'>QR expire hone par refresh karo.</p>"
-            "<button onclick='location.reload()' style='padding:10px 20px;background:#25D366;"
-            "color:white;border:none;border-radius:5px;font-size:16px;cursor:pointer'>"
-            "🔄 Refresh QR</button><br><br><a href='/'>Dashboard</a></body></html>",
+            "<html><body style='font-family:Arial;text-align:center;background:#111b21;color:#fff'>"
+            "<h2>📱 QR Scan Karo</h2>"
+            "<img src='/qr.png?t=" + str(int(time.time())) + "' style='width:280px;border:4px solid #25D366;border-radius:10px'/>"
+            "<br><br><button onclick='location.reload()'>🔄 Refresh QR</button></body></html>",
             mimetype="text/html"
         )
-    except Exception as e:
-        return Response(
-            f"<h2 style='color:red'>Error: {e}</h2><pre>{traceback.format_exc()}</pre>",
-            mimetype="text/html"
-        )
+    except Exception:
+        return Response(f"<pre>{traceback.format_exc()}</pre>", mimetype="text/html")
 
 
 @app.route('/qr.png')
 def qr_png():
     if not os.path.exists(QR_FILE):
-        return Response("QR nahi hai. Pehle /qr kholo.", status=404)
+        return Response("QR nahi hai", status=404)
     resp = send_from_directory(os.path.dirname(QR_FILE), os.path.basename(QR_FILE))
     resp.headers["Cache-Control"] = "no-store"
     return resp
@@ -835,19 +1113,10 @@ def qr_png():
 @app.route('/proof.png')
 def proof_png():
     if not os.path.exists(PROOF_FILE):
-        return Response("Abhi koi proof screenshot nahi hai.", status=404)
+        return Response("Proof nahi hai", status=404)
     resp = send_from_directory(os.path.dirname(PROOF_FILE), os.path.basename(PROOF_FILE))
     resp.headers["Cache-Control"] = "no-store"
     return resp
-
-
-@app.route('/lookup', methods=['POST'])
-def lookup():
-    data = request.get_json(silent=True) or {}
-    phone = str(data.get('phone', '')).strip()
-    if not phone:
-        return jsonify({"error": "Number daalo"}), 400
-    return jsonify(lookup_number(phone))
 
 
 @app.route('/send_once', methods=['POST'])
@@ -855,9 +1124,10 @@ def send_once():
     data = request.get_json(silent=True) or {}
     phone = str(data.get('phone', '')).strip()
     message = str(data.get('message', 'Report')).strip()
+    prof = str(data.get('profile_id', 'default')).strip() or "default"
     if not phone:
-        return jsonify({"error": "Phone number daalo"}), 400
-    dur, status, detail = send_one_real(phone, message)
+        return jsonify({"error": "Target number daalo"}), 400
+    dur, status, detail = send_one_real(phone, message, profile_id=prof, rotate_api_each=True)
     return jsonify({
         "success": is_success_status(status),
         "real_status": status,
@@ -868,33 +1138,51 @@ def send_once():
     })
 
 
+@app.route('/send_batch', methods=['POST'])
+def send_batch():
+    data = request.get_json(silent=True) or {}
+    phones = parse_target_phones(data.get('phones', data.get('phone', '')))
+    message = str(data.get('message', 'Report')).strip()
+    prof = str(data.get('profile_id', 'default')).strip() or "default"
+    if not phones:
+        return jsonify({"error": "Kam se kam ek target number daalo"}), 400
+
+    results = []
+    for p in phones:
+        dur, status, detail = send_one_real(p, f"{message} | {time.strftime('%H:%M:%S')}", profile_id=prof, rotate_api_each=True)
+        results.append({"phone": p, "status": status, "duration": dur, "detail": detail})
+
+    return jsonify({"success": True, "results": results})
+
+
 @app.route('/start', methods=['POST'])
 def start():
     global is_running, current_config
     data = request.get_json(silent=True) or {}
-    phone = str(data.get('phone', '')).strip()
+    phones = parse_target_phones(data.get('phones', data.get('phone', '')))
     message = str(data.get('message', 'Report')).strip()
+    prof = str(data.get('profile_id', 'default')).strip() or "default"
     try:
-        interval = max(10, float(data.get('interval', 30)))
+        interval = max(1.0, float(data.get('interval', 5)))
     except Exception:
-        interval = 30
+        interval = 5.0
 
-    if not phone:
-        return jsonify({"error": "Phone number daalo"}), 400
+    if not phones:
+        return jsonify({"error": "Kam se kam ek target number daalo"}), 400
 
     with lock:
         if is_running:
-            return jsonify({"error": "Pehle se chal raha hai"}), 400
+            return jsonify({"error": "Report pehle se chal raha hai"}), 400
         is_running = True
-        current_config = {"phone": phone, "message": message, "interval": interval}
+        current_config = {"phones": phones, "message": message, "interval": interval, "profile_id": prof}
 
-    push_step("Continuous report start ho gaya", phone)
+    push_step(f"Multi-report start ({len(phones)} nos, {interval}s)", ", ".join(phones[:3]))
     threading.Thread(
         target=continuous_worker,
-        args=(phone, message, interval),
+        args=(phones, message, interval, prof),
         daemon=True
     ).start()
-    return jsonify({"success": True})
+    return jsonify({"success": True, "phones": phones})
 
 
 @app.route('/stop', methods=['POST'])
@@ -902,7 +1190,7 @@ def stop():
     global is_running
     with lock:
         is_running = False
-    push_step("Continuous report band kar diya gaya")
+    push_step("Report stop kar diya gaya")
     return jsonify({"success": True})
 
 
@@ -913,9 +1201,11 @@ def status():
             "running": is_running,
             "logged_in": logged_in_cache,
             "headless": HEADLESS,
+            "active_profile": _active_profile_id,
             "active_step": active_step,
-            "steps": list(live_steps[:15]),
-            "profile_dir": USER_DATA_DIR,
+            "steps": list(live_steps[:25]),
+            "stats": dict(stats_counter),
+            "api_pool": list(api_pool),
             "config": dict(current_config) if is_running else None,
             "last_error": last_error,
             "proof_time": last_proof_time
@@ -925,18 +1215,20 @@ def status():
 @app.route('/live_reports')
 def live_reports():
     with lock:
-        return jsonify(list(report_logs[:30]))
+        return jsonify(list(report_logs[:50]))
 
 
 @app.route('/reset_browser', methods=['POST'])
 def reset_browser():
     global logged_in_cache
+    data = request.get_json(silent=True) or {}
+    prof = str(data.get('profile_id', _active_profile_id or 'default')).strip() or "default"
     with browser_lock:
         _quit_browser_locked()
-        _clear_stale_profile_locks()
+        _clear_stale_profile_locks(get_profile_dir(prof))
         with lock:
             logged_in_cache = False
-    push_step("Browser reset — /pair ya /qr se dobara link karo")
+    push_step(f"Browser reset [{prof}] — dobara pair code nikalo")
     return jsonify({"success": True})
 
 
